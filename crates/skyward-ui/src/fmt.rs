@@ -5,11 +5,11 @@ use crate::app::{
 use crate::lang::{Lang, Text};
 use crate::strings::*;
 use jiff::civil::DateTime;
-use jiff::tz::TimeZone;
+pub use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use skyward_info::{Battery, Charge, Cpu, PatchLevel, Storage};
 use skyward_install::ota::Trouble;
-use skyward_install::{Downgrade, Failure, ImageKind, Ramdisk, Refusal};
+use skyward_install::{Downgrade, Failure, ImageKind, Place as FlashPlace, Ramdisk, Refusal, Target as FlashTarget};
 use skyward_net::download::Failure as DownloadFailure;
 use skyward_net::reach::Reach;
 use skyward_net::github::Unanswered;
@@ -294,7 +294,8 @@ pub fn snapshot_backup_note(_l: Lang, s: &SnapshotState) -> Option<&'static str>
 }
 
 /// Why backing up, or restoring, did not start.
-pub fn backup_refusal(_l: Lang, r: &BackupRefusal, restore: bool) -> String {
+pub fn backup_refusal(l: Lang, r: &BackupRefusal, restore: bool) -> String {
+    Lang::speak(l);
     match r {
         BackupRefusal::Room { needed, free } => {
             let (needed, free) = (gb(*needed), gb(*free));
@@ -315,8 +316,7 @@ pub fn backup_refusal(_l: Lang, r: &BackupRefusal, restore: bool) -> String {
         }
         BackupRefusal::OtherPhone(device) => crate::t!(S_THIS_BACKUP_IS_FROM_ANOTHER_DEVICE_AND_CANT_BE_RESTORED_TO_THIS_PHONE, device = device),
         BackupRefusal::Resized(name) => crate::t!(S_ISNT_THE_SIZE_IT_WAS_AT_THE_BACKUP_SO_THE_SYSTEM_MAY_HAVE_BEEN_UPDATED_THE_BACKUPS_SYSTEM_PARTITIONS_CANT_BE_RESTORED_TO_THE_CURRENT_SYSTEM, name = name),
-        BackupRefusal::DataReset => S_THE_DATA_PARTITION_WAS_MADE_ANEW_AFTER_THE_BACKUP_AS_A_FACTORY_RESET_DOES_SO_THE_BACKUPS_DATA_PARTITION_CANT_BE_RESTORED
-            .into(),
+        BackupRefusal::OlderAndroid { was, now } => crate::t!(T_BACKUP_REFUSED_OLDER_ANDROID, was = was, now = now),
     }
 }
 
@@ -425,11 +425,11 @@ fn part_in_sentence(p: Part) -> &'static str {
 
 /// A name that opens an English title, as it reads within a sentence: its
 /// first letter small, unless the word is written all in capitals.
-fn in_sentence(name: &str) -> String {
+fn in_sentence(l: Lang, name: &str) -> String {
     let mut chars = name.chars();
     match (chars.next(), chars.next()) {
         (Some(first), Some(second)) if first.is_uppercase() && !second.is_uppercase() => {
-            first.to_lowercase().chain(name[first.len_utf8()..].chars()).collect()
+            l.lowercase(&name[..first.len_utf8()]) + &name[first.len_utf8()..]
         }
         _ => name.to_string(),
     }
@@ -438,24 +438,29 @@ fn in_sentence(name: &str) -> String {
 /// Things named in a row: in Chinese with 、 between them, in English with
 /// commas, each after the first as a sentence names it.
 pub fn list<'a>(l: Lang, names: impl IntoIterator<Item = &'a str>) -> String {
-    let names: Vec<String> = names.into_iter().enumerate().map(|(k, n)| if l == Lang::En && k > 0 { in_sentence(n) } else { n.to_string() }).collect();
-    names.join(S_TEXT_4)
+    Lang::speak(l);
+    let small = T_LIST_LOWERCASE_AFTER_FIRST[l as usize];
+    let names: Vec<String> = names.into_iter().enumerate().map(|(k, n)| if small && k > 0 { in_sentence(l, n) } else { n.to_string() }).collect();
+    names.join(&T_LIST_SEPARATOR)
 }
 
 /// Users by how the pages call them: the owner, then the others by number,
 /// as「the owner, user 999」, or as an English sentence names them, as "the owner
 /// and user 999".
-pub fn users(_l: Lang, users: &[u32]) -> String {
+pub fn users(l: Lang, users: &[u32]) -> String {
+    Lang::speak(l);
     let names: Vec<String> = users
         .iter()
         .map(|&u| match u {
-            0 => S_THE_OWNER.to_string(),
-            u => crate::t!(S_USER, u = u),
+            0 => T_USERS_OWNER.to_string(),
+            u => crate::t!(T_USERS_USER, u = u),
         })
         .collect();
     match names.as_slice() {
-        [.., last] if names.len() > 1 => format!("{} and {last}", names[..names.len() - 1].join(", ")),
-        _ => names.join(""),
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => crate::t!(T_LIST_TWO, a = a, b = b),
+        [rest @ .., last] => crate::t!(T_LIST_END, rest = rest.join(", "), last = last),
     }
 }
 
@@ -605,13 +610,27 @@ pub fn bytes(n: u64) -> String {
 }
 
 /// The months, as English names them.
-const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const MONTHS: [Text; 12] = [
+    T_DATE_MONTH_JANUARY,
+    T_DATE_MONTH_FEBRUARY,
+    T_DATE_MONTH_MARCH,
+    T_DATE_MONTH_APRIL,
+    T_DATE_MONTH_MAY,
+    T_DATE_MONTH_JUNE,
+    T_DATE_MONTH_JULY,
+    T_DATE_MONTH_AUGUST,
+    T_DATE_MONTH_SEPTEMBER,
+    T_DATE_MONTH_OCTOBER,
+    T_DATE_MONTH_NOVEMBER,
+    T_DATE_MONTH_DECEMBER,
+];
 
 /// A day of the calendar as the language writes it: `May 8, 2026`,
 /// `May 8, 2026`.
-fn day(_l: Lang, year: i32, month: i32, d: i32) -> String {
-    let name = MONTHS[(month - 1) as usize];
-    crate::t!(S_TEXT_2, name = name, d = d, year = year)
+fn day(l: Lang, year: i32, month: i32, d: i32) -> String {
+    Lang::speak(l);
+    let month = MONTHS[(month - 1) as usize];
+    crate::t!(T_DATE_DAY, year = year, month = month, d = d)
 }
 
 /// `April 1, 2026`
@@ -624,23 +643,40 @@ pub fn patch(l: Lang, p: &PatchLevel) -> String {
 pub fn rules(zone: usize) -> &'static TimeZone {
     static RULES: OnceLock<Vec<TimeZone>> = OnceLock::new();
     let all = RULES.get_or_init(|| {
-        TIME_ZONES.iter().map(|&(_, _, name)| TimeZone::get(name).expect("the recovery carries the rules of every zone listed")).collect()
+        TIME_ZONES.iter().map(|zone| TimeZone::get(zone.tz).expect("the recovery carries the rules of every zone listed")).collect()
     });
     &all[zone]
 }
 
-/// A Unix time on the calendar and clock of the zone at `zone` in
-/// [`TIME_ZONES`]. A time past either end of the calendar, as a damaged
-/// file's can be, is taken as that end.
-fn local(unix: i64, zone: usize) -> DateTime {
+/// A Unix time as the calendar keeps it. A time past either end of the
+/// calendar, as a damaged file's can be, is taken as that end.
+fn instant(unix: i64) -> Timestamp {
     let unix = unix.clamp(Timestamp::MIN.as_second(), Timestamp::MAX.as_second());
-    let at = Timestamp::from_second(unix).expect("a time within the calendar");
-    at.to_zoned(rules(zone).clone()).datetime()
+    Timestamp::from_second(unix).expect("a time within the calendar")
 }
 
-/// The day a Unix time falls on in the zone at `zone` in [`TIME_ZONES`],
-/// `May 8, 2026`.
-pub fn date(l: Lang, unix: i64, zone: usize) -> String {
+/// A Unix time on the calendar and clock of `zone`.
+fn local(unix: i64, zone: &TimeZone) -> DateTime {
+    instant(unix).to_zoned(zone.clone()).datetime()
+}
+
+/// How far ahead of UTC the clocks of `zone` are at a Unix time, in
+/// seconds: less than none to the west of it.
+pub fn utc_offset_seconds(unix: i64, zone: &TimeZone) -> i32 {
+    zone.to_offset(instant(unix)).seconds()
+}
+
+/// How far from UTC the clocks of `zone` are at a Unix time, as a list of
+/// zones tells it: `UTC+08:00`, `UTC−03:30`.
+pub fn utc_offset(unix: i64, zone: &TimeZone) -> String {
+    let seconds = utc_offset_seconds(unix, zone);
+    let minutes = seconds.unsigned_abs() / 60;
+    format!("UTC{}{:02}:{:02}", if seconds < 0 { '−' } else { '+' }, minutes / 60, minutes % 60)
+}
+
+/// The day a Unix time falls on in `zone`, `2026年5月8日`.
+pub fn date(l: Lang, unix: i64, zone: &TimeZone) -> String {
+    Lang::speak(l);
     let d = local(unix, zone);
     day(l, d.year().into(), d.month().into(), d.day().into())
 }
@@ -648,8 +684,8 @@ pub fn date(l: Lang, unix: i64, zone: usize) -> String {
 /// When a list entry last changed, as the stock file manager tells it
 /// against `now`, when the folder was read: the time for today, month and
 /// day for a file from this year, and the whole date for a folder from this
-/// year or anything older; all in the zone at `zone` in [`TIME_ZONES`].
-pub fn file_time(unix: i64, folder: bool, now: i64, zone: usize) -> String {
+/// year or anything older; all in `zone`.
+pub fn file_time(unix: i64, folder: bool, now: i64, zone: &TimeZone) -> String {
     let (day, today) = (local(unix, zone).date(), local(now, zone).date());
     if day == today {
         clock(unix, zone)
@@ -679,23 +715,23 @@ pub fn file_size(bytes: u64) -> String {
     format!("{n} {}", UNITS[unit])
 }
 
-/// A Unix time in the zone at `zone` in [`TIME_ZONES`], to the minute:
-/// `October 19, 2026, 02:31`, `October 19, 2026, 02:31`.
-pub fn datetime(l: Lang, unix: i64, zone: usize) -> String {
+/// A Unix time in `zone`, to the minute: `October 19, 2026, 02:31`,
+/// `October 19, 2026, 02:31`.
+pub fn datetime(l: Lang, unix: i64, zone: &TimeZone) -> String {
+    Lang::speak(l);
     let (date, clock) = (date(l, unix, zone), clock(unix, zone));
-    crate::t!(S_TEXT_3, date = date, clock = clock)
+    crate::t!(T_DATE_AT, date = date, clock = clock)
 }
 
-/// The time of day in the zone at `zone` in [`TIME_ZONES`], `HH:MM`, as
-/// the status bar shows it.
-pub fn clock(unix: i64, zone: usize) -> String {
+/// The time of day in `zone`, `HH:MM`, as the status bar shows it.
+pub fn clock(unix: i64, zone: &TimeZone) -> String {
     let t = local(unix, zone);
     format!("{:02}:{:02}", t.hour(), t.minute())
 }
 
-/// A Unix time in the zone at `zone` in [`TIME_ZONES`], to the second, as
-/// the name of what is saved then, which sorts by it: `20261021-133000`.
-pub fn stamp(unix: i64, zone: usize) -> String {
+/// A Unix time in `zone`, to the second, as the name of what is saved
+/// then, which sorts by it: `20261021-133000`.
+pub fn stamp(unix: i64, zone: &TimeZone) -> String {
     let t = local(unix, zone);
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.year(), t.month(), t.day(), t.hour(), t.minute(), t.second())
 }
@@ -729,8 +765,9 @@ pub fn mode(mode: u32) -> String {
 
 /// The line under an entry's name in the file list, laid out as the stock
 /// file manager lays it out, with dates told against `now`, when the folder
-/// was read, in the zone at `zone` in [`TIME_ZONES`].
-pub fn file_line(l: Lang, f: &FileRow, now: i64, zone: usize) -> String {
+/// was read, in `zone`.
+pub fn file_line(l: Lang, f: &FileRow, now: i64, zone: &TimeZone) -> String {
+    Lang::speak(l);
     const DIVIDER: &str = "  |  ";
     match &f.kind {
         FileKind::Folder { items: Some(n) } => {
@@ -740,63 +777,61 @@ pub fn file_line(l: Lang, f: &FileRow, now: i64, zone: usize) -> String {
             };
             format!("{}{DIVIDER}{items}", file_time(f.modified, true, now, zone))
         }
-        FileKind::Folder { items: None } => S_UNREADABLE.to_string(),
+        FileKind::Folder { items: None } => T_COMMON_UNREADABLE.to_string(),
         FileKind::File => format!("{}{DIVIDER}{}", file_time(f.modified, false, now, zone), file_size(f.size)),
-        FileKind::Link { target, .. } => crate::t!(S_LINK_TO, target = target),
+        FileKind::Link { target, .. } => crate::t!(T_FILES_LINE_LINK_TO, target = target),
         FileKind::Special => {
             let what = match f.mode & 0o170_000 {
-                0o020_000 => S_CHARACTER_DEVICE,
-                0o060_000 => S_BLOCK_DEVICE,
-                0o010_000 => S_PIPE,
-                _ => S_SOCKET,
+                0o020_000 => T_FILES_LINE_CHAR_DEVICE,
+                0o060_000 => T_FILES_LINE_BLOCK_DEVICE,
+                0o010_000 => T_FILES_LINE_PIPE,
+                _ => T_FILES_LINE_SOCKET,
             };
             format!("{}{DIVIDER}{what}", file_time(f.modified, false, now, zone))
         }
     }
 }
 
-/// The parts a backup holds: `boot, system`.
-pub fn parts(l: Lang, held: &[bool; 4]) -> String {
+/// The parts a backup holds: `启动分区、系统分区`.
+pub fn parts(l: Lang, held: &[bool; 5]) -> String {
+    Lang::speak(l);
     list(l, BACKUP_PARTS.iter().zip(held).filter(|&(_, &on)| on).map(|(name, _)| &***name))
 }
 
 /// What an image is, and what it holds.
-pub fn image_kind(_l: Lang, kind: ImageKind) -> (&'static str, &'static str) {
-    const RECOVERY: Text = S_RECOVERY_IMAGE;
-    const BOOT: Text = S_BOOT_IMAGE;
-    let (name, holds) = match kind {
-        ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery } => {
-            (RECOVERY, S_HOLDS_A_KERNEL_AND_A_RECOVERY_RAMDISK)
-        }
-        ImageKind::Boot { kernel: false, ramdisk: Ramdisk::Recovery } => {
-            (RECOVERY, S_HOLDS_A_RECOVERY_RAMDISK_ALONE)
-        }
-        ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Generic } => {
-            (BOOT, S_HOLDS_A_KERNEL_AND_A_GENERIC_RAMDISK)
-        }
-        ImageKind::Boot { kernel: true, ramdisk: Ramdisk::None } => (BOOT, S_HOLDS_A_KERNEL_ALONE),
-        ImageKind::Boot { kernel: false, .. } => (BOOT, S_HOLDS_A_GENERIC_RAMDISK_ALONE),
-        ImageKind::VendorBoot => {
-            (S_VENDOR_BOOT_IMAGE, S_HOLDS_THE_VENDOR_RAMDISK_AND_DEVICE_TREE)
-        }
-        ImageKind::Dtbo => (S_DTBO_IMAGE, S_HOLDS_DEVICE_TREE_OVERLAYS),
-        ImageKind::Vbmeta => (S_VBMETA_IMAGE, S_HOLDS_VERIFIED_BOOT_DATA),
+pub fn image_kind(l: Lang, kind: ImageKind) -> (&'static str, String) {
+    Lang::speak(l);
+    let (name, holds): (Text, String) = match kind {
+        ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery } => (T_IMAGE_RECOVERY, T_IMAGE_HOLDS_KERNEL_AND_RECOVERY_RAMDISK.to_string()),
+        ImageKind::Boot { kernel: false, ramdisk: Ramdisk::Recovery } => (T_IMAGE_RECOVERY, T_IMAGE_HOLDS_RECOVERY_RAMDISK.to_string()),
+        ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Generic } => (T_IMAGE_BOOT, T_IMAGE_HOLDS_KERNEL_AND_GENERIC_RAMDISK.to_string()),
+        ImageKind::Boot { kernel: true, ramdisk: Ramdisk::None } => (T_IMAGE_BOOT, T_IMAGE_HOLDS_KERNEL.to_string()),
+        ImageKind::Boot { kernel: false, .. } => (T_IMAGE_BOOT, T_IMAGE_HOLDS_GENERIC_RAMDISK.to_string()),
+        ImageKind::VendorBoot => (T_IMAGE_VENDOR_BOOT, T_IMAGE_HOLDS_VENDOR_RAMDISK.to_string()),
+        ImageKind::Dtbo => (T_IMAGE_DTBO, T_IMAGE_HOLDS_OVERLAYS.to_string()),
+        ImageKind::Vbmeta => (T_IMAGE_VBMETA, T_IMAGE_HOLDS_VERIFIED_BOOT_DATA.to_string()),
+        ImageKind::Super => (T_IMAGE_WHOLE_SUPER, T_IMAGE_HOLDS_LOGICAL_PARTITIONS.to_string()),
+        ImageKind::Filesystem(filesystem) => (T_IMAGE_PARTITION, crate::t!(T_IMAGE_HOLDS_FILESYSTEM, fs = filesystem.name())),
+        ImageKind::Other => (T_IMAGE_PARTITION, T_IMAGE_HOLDS_UNIDENTIFIED.to_string()),
     };
     (name, holds)
 }
 
 /// What a partition an image can go to is for.
-pub fn partition_role(_l: Lang, name: &str) -> &'static str {
-    match name {
-        "boot" => S_KERNEL,
-        "init_boot" => S_GENERIC_RAMDISK,
-        "recovery" => S_RECOVERY,
-        "vendor_boot" => S_VENDOR_RAMDISK_AND_DEVICE_TREE,
-        "dtbo" => S_DEVICE_TREE_OVERLAYS,
-        "vbmeta" => S_VERIFIED_BOOT_DATA,
-        "vbmeta_system" => S_VERIFICATION_DATA_OF_THE_SYSTEM_PARTITIONS,
-        "vbmeta_vendor" => S_VERIFICATION_DATA_OF_THE_VENDOR_PARTITIONS,
-        _ => S_PARTITION,
+pub fn partition_role(l: Lang, partition: &FlashTarget) -> &'static str {
+    Lang::speak(l);
+    match (partition.place, partition.name.as_str()) {
+        (FlashPlace::Logical, _) => T_IMAGE_ROLE_LOGICAL,
+        (FlashPlace::Single, _) => T_IMAGE_ROLE_WHOLE_SUPER,
+        (FlashPlace::Slotted, "boot") => T_IMAGE_ROLE_BOOT,
+        (FlashPlace::Slotted, "init_boot") => T_IMAGE_ROLE_INIT_BOOT,
+        (FlashPlace::Slotted, "recovery") => T_IMAGE_ROLE_RECOVERY,
+        (FlashPlace::Slotted, "vendor_boot") => T_IMAGE_ROLE_VENDOR_BOOT,
+        (FlashPlace::Slotted, "dtbo") => T_IMAGE_ROLE_DTBO,
+        (FlashPlace::Slotted, "vbmeta") => T_IMAGE_ROLE_VBMETA,
+        (FlashPlace::Slotted, "vbmeta_system") => T_IMAGE_ROLE_VBMETA_SYSTEM,
+        (FlashPlace::Slotted, "vbmeta_vendor") => T_IMAGE_ROLE_VBMETA_VENDOR,
+        (FlashPlace::Slotted, _) => T_IMAGE_ROLE_PARTITION,
     }
 }
 
@@ -839,19 +874,9 @@ pub fn mount_failure(_l: Lang, m: &MountFailure) -> String {
     }
 }
 
-/// How another package is given to the installer from where this one came
-/// from: the computer sends it, or another file is chosen, as one is in
-/// place of a package the system named. English starts its sentence with it.
-fn give(_l: Lang, source: Source) -> &'static str {
-    match source {
-        Source::Computer | Source::Rescue => S_SEND,
-        Source::File(_) | Source::Opened { .. } | Source::Asked { .. } => S_CHOOSE,
-    }
-}
-
 /// Why a package that goes back to an older build or security patch is
 /// offered anyway, in the zone at `zone` in [`TIME_ZONES`].
-pub fn downgrade(l: Lang, d: &Downgrade, zone: usize) -> String {
+pub fn downgrade(l: Lang, d: &Downgrade, zone: &TimeZone) -> String {
     let mut said = Vec::new();
     if let Some((package, installed)) = d.build {
         let (package, installed) = (date(l, package, zone), date(l, installed, zone));
@@ -865,40 +890,50 @@ pub fn downgrade(l: Lang, d: &Downgrade, zone: usize) -> String {
 
 /// Why a package from `source` was not installed, for a phone with this
 /// codename, its dates in the zone at `zone` in [`TIME_ZONES`].
-pub fn refusal(l: Lang, r: &Refusal, codename: &str, source: Source, zone: usize) -> String {
-    let give = give(l, source);
+pub fn refusal(l: Lang, r: &Refusal, codename: &str, source: Source, zone: &TimeZone) -> String {
+    Lang::speak(l);
     match r {
-        Refusal::Unknown => crate::t!(S_THIS_FILE_ISNT_RECOGNIZED_AN_A_B_FULL_OTA_PACKAGE_A_FLASHABLE_ZIP_OR_A_PARTITION_IMAGE, give = give),
-        Refusal::Image => crate::t!(S_A_PARTITION_IMAGE_CANT_BE_INSTALLED_THIS_WAY_AN_A_B_FULL_OTA_PACKAGE_OR_A_FLASHABLE_ZIP, give = give),
-        Refusal::NotAb(kind) if kind.is_empty() => crate::t!(S_THIS_PACKAGE_DOESNT_SAY_ITS_TYPE_AN_A_B_FULL_OTA_PACKAGE, give = give),
-        Refusal::NotAb(kind) => crate::t!(S_THIS_PACKAGES_TYPE_IS_AN_A_B_FULL_OTA_PACKAGE, kind = kind, give = give),
+        Refusal::Unknown => match matches!(source, Source::Computer | Source::Rescue) {
+            true => T_INSTALL_REFUSED_UNKNOWN_SEND.to_string(),
+            false => T_INSTALL_REFUSED_UNKNOWN_CHOOSE.to_string(),
+        },
+        Refusal::Image => match matches!(source, Source::Computer | Source::Rescue) {
+            true => T_INSTALL_REFUSED_IMAGE_SEND.to_string(),
+            false => T_INSTALL_REFUSED_IMAGE_CHOOSE.to_string(),
+        },
+        Refusal::NotAb(kind) if kind.is_empty() => match matches!(source, Source::Computer | Source::Rescue) {
+            true => T_INSTALL_REFUSED_UNTYPED_SEND.to_string(),
+            false => T_INSTALL_REFUSED_UNTYPED_CHOOSE.to_string(),
+        },
+        Refusal::NotAb(kind) => match matches!(source, Source::Computer | Source::Rescue) {
+            true => crate::t!(T_INSTALL_REFUSED_NOT_AB_SEND, kind = kind),
+            false => crate::t!(T_INSTALL_REFUSED_NOT_AB_CHOOSE, kind = kind),
+        },
         Refusal::NoSlots => S_AN_A_B_FULL_OTA_PACKAGE_CANT_BE_INSTALLED_ON_A_PHONE_WITHOUT_SLOTS.into(),
-        Refusal::OtherDevice(devices) => crate::t!(S_THIS_PACKAGE_IS_FOR_AND_THIS_PHONE_IS, devices = devices, codename = codename),
-        Refusal::OtherSerial => S_THIS_PACKAGE_IS_ONLY_FOR_DEVICES_WITH_CERTAIN_SERIAL_NUMBERS_AND_THIS_PHONE_ISNT_ONE_OF_THEM
-            .into(),
-        Refusal::Incremental => crate::t!(S_AN_INCREMENTAL_OTA_PACKAGE_CANT_BE_INSTALLED_A_FULL_OTA_PACKAGE, give = give),
+        Refusal::OtherDevice(devices) => crate::t!(T_INSTALL_REFUSED_OTHER_DEVICE, devices = devices, codename = codename),
+        Refusal::OtherSerial => T_INSTALL_REFUSED_OTHER_SERIAL.to_string(),
+        Refusal::Incremental => match matches!(source, Source::Computer | Source::Rescue) {
+            true => T_INSTALL_REFUSED_INCREMENTAL_SEND.to_string(),
+            false => T_INSTALL_REFUSED_INCREMENTAL_CHOOSE.to_string(),
+        },
         Refusal::Older { package, installed } => {
             let (package, installed) = (date(l, *package, zone), date(l, *installed, zone));
-            crate::t!(S_THIS_PACKAGE_WAS_BUILT_ON_BEFORE_THE_CURRENT_SYSTEM_BUILT_ON, package = package, installed = installed)
+            crate::t!(T_INSTALL_REFUSED_OLDER, package = package, installed = installed)
         }
-        Refusal::OlderPatch { package, installed } => crate::t!(S_THIS_PACKAGES_SECURITY_PATCH_IS_OLDER_THAN_THE_CURRENT_SYSTEMS, package = package, installed = installed),
-        Refusal::NoPartition => S_THIS_PHONE_HAS_NO_PARTITION_THIS_IMAGE_CAN_BE_FLASHED_TO.into(),
+        Refusal::OlderPatch { package, installed } => crate::t!(T_INSTALL_REFUSED_OLDER_PATCH, package = package, installed = installed),
+        Refusal::NoPartition => T_INSTALL_REFUSED_NO_PARTITION.to_string(),
         Refusal::Battery { level, charging } => {
             let least = skyward_install::least_charge(*charging);
-            crate::t!(S_THE_BATTERY_IS_AT_CHARGE_IT_PAST_THEN_TRY_AGAIN, level = level, least = least)
+            crate::t!(T_INSTALL_REFUSED_BATTERY, level = level, least = least)
         }
         Refusal::Pending(state) => {
             let standing = snapshot(l, state);
-            crate::t!(S_REBOOT_TO_THE_SYSTEM_TO_FINISH_THE_LAST_UPDATE_THEN_TRY_AGAIN, standing = standing)
+            crate::t!(T_INSTALL_REFUSED_PENDING, standing = standing)
         }
-        Refusal::OldHost => S_THE_COMPUTERS_ADB_IS_TOO_OLD_UPDATE_ANDROID_SDK_PLATFORM_TOOLS_THEN_TRY_AGAIN
-            .into(),
-        Refusal::Unsigned => S_THIS_ZIP_ISNT_SIGNED_TURN_OFF_VERIFY_ZIP_SIGNATURES_THEN_TRY_AGAIN
-            .into(),
-        Refusal::Unverified => S_THIS_ZIPS_SIGNATURE_DIDNT_VERIFY_TURN_OFF_VERIFY_ZIP_SIGNATURES_THEN_TRY_AGAIN
-            .into(),
-        Refusal::Panicked => S_THIS_UPDATE_CANT_BE_INSTALLED_NOW_REBOOT_TO_THE_SYSTEM_THEN_TRY_AGAIN
-            .into(),
+        Refusal::OldHost => T_INSTALL_REFUSED_OLD_HOST.to_string(),
+        Refusal::Unsigned => T_INSTALL_REFUSED_UNSIGNED.to_string(),
+        Refusal::Unverified => T_INSTALL_REFUSED_UNVERIFIED.to_string(),
+        Refusal::Panicked => T_INSTALL_REFUSED_PANICKED.to_string(),
         Refusal::SystemAsked => S_THE_SYSTEM_ASKED_FOR_ANOTHER_SYSTEM_TO_BE_INSTALLED_WHICH_ONLY_GOES_IN_BY_HAND_ON_THIS_PHONE
             .into(),
         Refusal::DataClosed => S_THE_OTHER_SYSTEM_GOES_INTO_THE_DATA_PARTITION_DECRYPT_IT_FIRST
@@ -908,8 +943,7 @@ pub fn refusal(l: Lang, r: &Refusal, codename: &str, source: Source, zone: usize
             let (least, room) = (bytes(*least), bytes(*room));
             crate::t!(S_THIS_SYSTEM_NEEDS_AT_LEAST_AND_THE_DATA_PARTITION_HAS_TO_SPARE, least = least, room = room)
         }
-        Refusal::NotBrick(_) | Refusal::NoSerial => unreachable!("only a request to erase partitions is refused as {r:?}"),
-    }
+        Refusal::NotBrick(_) | Refusal::NoSerial => unreachable!("only a request to erase partitions is refused as {r:?}"),    }
 }
 
 /// Why the system's request to erase the partitions it lists was not
@@ -933,14 +967,13 @@ pub fn erase_request_refusal(_l: Lang, r: &Refusal, codename: &str) -> String {
 /// What went wrong installing a package from `source`, and the details
 /// behind it when there are any.
 pub fn failure(l: Lang, f: &Failure, source: Source) -> (String, Option<String>) {
+    Lang::speak(l);
     let said = |text: Text| text.to_string();
     match f {
         Failure::Engine(code) => {
             let what = match (Trouble::of(*code), source) {
-                (Trouble::Signature, _) => {
-                    let give = give(l, source);
-                    crate::t!(S_THE_PACKAGES_SIGNATURE_DIDNT_VERIFY_AN_OFFICIAL_PACKAGE, give = give)
-                }
+                (Trouble::Signature, Source::Computer | Source::Rescue) => T_INSTALL_FAILED_SIGNATURE_SEND.to_string(),
+                (Trouble::Signature, _) => T_INSTALL_FAILED_SIGNATURE_CHOOSE.to_string(),
                 (Trouble::Damaged, _) => said(S_THE_PACKAGE_IS_DAMAGED_DOWNLOAD_IT_AGAIN),
                 (Trouble::Older, _) => said(S_THE_PACKAGE_IS_TOO_OLD),
                 (Trouble::NoSpace, _) => said(S_NOT_ENOUGH_SPACE_IN_THE_SUPER_PARTITION),
@@ -1145,7 +1178,8 @@ pub fn skyward_download_failure(l: Lang, f: &DownloadFailure) -> String {
 }
 
 /// How the terminal page's shell ended.
-pub fn term_end(_l: Lang, end: &TermEnd) -> String {
+pub fn term_end(l: Lang, end: &TermEnd) -> String {
+    Lang::speak(l);
     match end {
         TermEnd::Exited(code) => crate::t!(S_THE_SHELL_EXITED_WITH_CODE, code = code),
         TermEnd::Signalled(signal) => crate::t!(S_SIGNAL_STOPPED_THE_SHELL, signal = signal),
@@ -1226,10 +1260,10 @@ pub fn screenshots_not_kept(_l: Lang, why: &str) -> String {
 }
 
 /// The name a screenshot taken `unix_ms` milliseconds into Unix time is saved
-/// under, in the zone at `zone` in [`TIME_ZONES`]: as the system names its
-/// own, the time to the millisecond and then where it was taken,
+/// under, in `zone`: as the system names its own, the time to the
+/// millisecond and then where it was taken,
 /// `Screenshot_2026-10-26-01-45-00-123_Skyward.png`.
-pub fn screenshot_name(unix_ms: i64, zone: usize) -> String {
+pub fn screenshot_name(unix_ms: i64, zone: &TimeZone) -> String {
     let t = local(unix_ms.div_euclid(1000), zone);
     format!(
         "Screenshot_{:04}-{:02}-{:02}-{:02}-{:02}-{:02}-{:03}_Skyward.png",
@@ -1249,8 +1283,9 @@ pub const TERMINAL_BUSY: Text = S_THE_TERMINAL_IS_RUNNING_A_COMMAND_END_IT_THEN_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::listed;
 
-    const HANS: Lang = Lang::En;
+    const HANS: Lang = Lang::Hans;
 
     // Xiaomi 13 Ultra (ishtar, 16 GB + 512 GB): readings from `skyward info`
     // and the strings its stock About pages print for them.
@@ -1305,22 +1340,98 @@ mod tests {
 
     // Xiaomi 17 Ultra build and panel, as its stock settings print them.
 
-
-
+    #[test]
+    fn sizes_and_dates() {
+        assert_eq!(bytes(7_103_041_280), "7.1GB");
+        assert_eq!(bytes(100_663_296), "100.7MB");
+        assert_eq!(bytes(131_072), "131KB");
+        assert_eq!(bytes(64), "64B");
+        // The Xiaomi 13 Ultra's installed system, by its ro.build.date.utc.
+        assert_eq!(date(HANS, 1_778_243_655, china()), "2026年5月8日");
+        assert_eq!(date(Lang::En, 1_778_243_655, china()), "May 8, 2026");
+        assert_eq!(date(HANS, 0, china()), "1970年1月1日");
+        // Midnight on a leap day in UTC is eight in the morning in China.
+        assert_eq!(date(HANS, 1_709_164_800, china()), "2024年2月29日");
+        assert_eq!(date(HANS, 1_709_164_800 - 8 * 3600 - 1, china()), "2024年2月28日");
+        assert_eq!(patch(HANS, &PatchLevel { year: 2026, month: 4, day: 1 }), "2026年4月1日");
+    }
 
     #[test]
+    fn times_to_the_minute_in_china() {
+        // 2026-10-18 18:31 UTC is 02:31 the next morning in Beijing.
+        assert_eq!(datetime(HANS, 1_792_348_260, china()), "2026年10月19日 02:31");
+        assert_eq!(datetime(Lang::En, 1_792_348_260, china()), "October 19, 2026, 02:31");
+        assert_eq!(clock(1_792_348_260, china()), "02:31");
+        // Midnight in Beijing is 16:00 UTC the day before.
+        assert_eq!(clock(1_792_339_200, china()), "00:00");
+        assert_eq!(stamp(1_792_348_265, china()), "20261019-023105");
+    }
+    #[test]
     fn a_screenshot_is_named_as_the_system_names_its_own() {
-        assert_eq!(screenshot_name(1_792_348_265_007, 0), "Screenshot_2026-10-19-02-31-05-007_Skyward.png");
+        assert_eq!(screenshot_name(1_792_348_265_007, china()), "Screenshot_2026-10-19-02-31-05-007_Skyward.png");
         assert_eq!(screenshot_name(1_792_348_265_999, zone("UTC")), "Screenshot_2026-10-18-18-31-05-999_Skyward.png", "in the zone chosen");
     }
 
-    /// Where a zone named in the tz database is in [`TIME_ZONES`].
-    fn zone(name: &str) -> usize {
-        TIME_ZONES.iter().position(|&(_, _, n)| n == name).expect("a zone listed")
+    /// The rules of a zone listed, by its name in the tz database.
+    fn zone(name: &str) -> &'static TimeZone {
+        rules(listed(name).expect("a zone listed"))
+    }
+
+    /// China's, which most of the tests tell their times in.
+    fn china() -> &'static TimeZone {
+        zone("Asia/Shanghai")
+    }
+
+    #[test]
+    fn a_list_of_zones_tells_how_far_each_is_from_utc() {
+        // 2026-07-01 12:00 UTC, and 2026-01-15 12:00 UTC.
+        let (summer, winter) = (1_782_907_200, 1_768_478_400);
+        assert_eq!(utc_offset(summer, china()), "UTC+08:00");
+        assert_eq!(utc_offset(summer, zone("UTC")), "UTC+00:00");
+        assert_eq!((utc_offset(summer, zone("Europe/London")), utc_offset(winter, zone("Europe/London"))), ("UTC+01:00".into(), "UTC+00:00".into()));
+        assert_eq!((utc_offset(summer, zone("America/New_York")), utc_offset(winter, zone("America/New_York"))), ("UTC−04:00".into(), "UTC−05:00".into()));
+        assert_eq!(utc_offset(summer, zone("Asia/Kolkata")), "UTC+05:30");
+        assert_eq!(utc_offset(summer, zone("Asia/Kathmandu")), "UTC+05:45");
+        assert_eq!((utc_offset(summer, zone("Australia/Adelaide")), utc_offset(winter, zone("Australia/Adelaide"))), ("UTC+09:30".into(), "UTC+10:30".into()));
+        assert_eq!(utc_offset_seconds(winter, zone("America/Los_Angeles")), -8 * 3600);
+    }
+
+    #[test]
+    fn the_recovery_carries_the_rules_of_every_name_a_zone_is_known_by() {
+        let mut names: Vec<&str> = TIME_ZONES.iter().flat_map(|zone| std::iter::once(zone.tz).chain(zone.also.iter().copied())).collect();
+        for name in &names {
+            assert!(TimeZone::get(name).is_ok(), "{name}");
+        }
+        let all = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all, "each name is one zone's");
+    }
+
+    #[test]
+    fn the_places_that_share_a_zone_s_name_keep_its_time() {
+        // Each month's middle, from 2026-01-15 12:00 UTC on.
+        let months: Vec<i64> = (0..24).map(|k| 1_768_478_400 + k * 2_629_800).collect();
+        let mut apart = Vec::new();
+        for zone in &TIME_ZONES {
+            let own = TimeZone::get(zone.tz).unwrap();
+            for also in zone.also {
+                let other = TimeZone::get(also).unwrap();
+                if months.iter().any(|&at| utc_offset_seconds(at, &other) != utc_offset_seconds(at, &own)) {
+                    apart.push((zone.tz, *also));
+                }
+            }
+        }
+        assert_eq!(apart, [], "names whose clocks part from their zone's");
     }
 
 
-
+    #[test]
+    fn a_time_past_the_calendar_shows_as_its_end() {
+        assert_eq!(date(HANS, i64::MAX, china()), "9999年12月31日");
+        assert_eq!(date(HANS, i64::MIN, zone("UTC")), "-9999年1月2日");
+        assert_eq!(date(Lang::En, i64::MAX, china()), "December 31, 9999");
+    }
     #[test]
     fn modes_read_as_ls_prints_them() {
         assert_eq!(mode(0o040_755), "drwxr-xr-x");
@@ -1331,18 +1442,33 @@ mod tests {
         assert_eq!(mode(0o020_600), "crw-------");
     }
 
-
+    #[test]
+    fn entries_say_what_they_are() {
+        // Changed at 2026-10-19 02:31 in Beijing; listed a week later.
+        let row = |kind, size, mode| FileRow { name: "x".into(), kind, size, modified: 1_792_348_260, mode, uid: 0, gid: 0 };
+        let later = 1_792_348_260 + 7 * 86_400;
+        assert_eq!(file_line(HANS, &row(FileKind::Folder { items: Some(6) }, 4096, 0o040_755), later, china()), "2026/10/19  |  6 项");
+        assert_eq!(file_line(Lang::Hant, &row(FileKind::Folder { items: Some(6) }, 4096, 0o040_755), later, china()), "2026/10/19  |  6 項");
+        assert_eq!(file_line(Lang::En, &row(FileKind::Folder { items: Some(6) }, 4096, 0o040_755), later, china()), "2026/10/19  |  6 items");
+        assert_eq!(file_line(Lang::En, &row(FileKind::Folder { items: Some(1) }, 4096, 0o040_755), later, china()), "2026/10/19  |  1 item");
+        assert_eq!(file_line(HANS, &row(FileKind::Folder { items: None }, 4096, 0o040_700), later, china()), "无法读取");
+        assert_eq!(file_line(HANS, &row(FileKind::File, 26_950, 0o100_644), later, china()), "10/19  |  26.95 KB");
+        let link = FileKind::Link { target: "/storage/self/primary".into(), folder: true };
+        assert_eq!(file_line(HANS, &row(link, 21, 0o120_777), later, china()), "链接到 /storage/self/primary");
+        assert_eq!(file_line(HANS, &row(FileKind::Special, 0, 0o060_600), later, china()), "10/19  |  块设备");
+        assert_eq!(file_line(Lang::En, &row(FileKind::Special, 0, 0o060_600), later, china()), "10/19  |  Block device");
+    }
     #[test]
     fn list_dates_are_told_against_the_day_the_folder_was_read() {
         // 2026-10-19 02:31 in Beijing.
         let at = 1_792_348_260;
-        assert_eq!(file_time(at, false, at + 3600, 0), "02:31", "today: the time");
-        assert_eq!(file_time(at, true, at + 3600, 0), "02:31", "a folder today too");
-        assert_eq!(file_time(at, false, at + 86_400, 0), "10/19", "this year: a file's month and day");
-        assert_eq!(file_time(at, true, at + 86_400, 0), "2026/10/19", "this year: a folder's whole date");
-        assert_eq!(file_time(at, false, at + 90 * 86_400, 0), "2026/10/19", "another year: the whole date");
+        assert_eq!(file_time(at, false, at + 3600, china()), "02:31", "today: the time");
+        assert_eq!(file_time(at, true, at + 3600, china()), "02:31", "a folder today too");
+        assert_eq!(file_time(at, false, at + 86_400, china()), "10/19", "this year: a file's month and day");
+        assert_eq!(file_time(at, true, at + 86_400, china()), "2026/10/19", "this year: a folder's whole date");
+        assert_eq!(file_time(at, false, at + 90 * 86_400, china()), "2026/10/19", "another year: the whole date");
         // 2026-10-18 23:59 UTC is already the 19th in Beijing.
-        assert_eq!(file_time(1_792_367_940, false, at, 0), "07:59");
+        assert_eq!(file_time(1_792_367_940, false, at, china()), "07:59");
         // In London the file changed on the evening of the 18th, the day
         // before.
         assert_eq!(file_time(1_792_348_260, false, 1_792_367_940, zone("Europe/London")), "10/18");
@@ -1361,11 +1487,75 @@ mod tests {
         assert_eq!(file_size(1_500_000), "1.5 MB");
     }
 
+    #[test]
+    fn a_backup_lists_its_parts() {
+        assert_eq!(parts(HANS, &[true, true, false, false, true]), "启动分区、系统分区、基带与 EFS");
+        assert_eq!(parts(Lang::Hant, &[true, true, false, true, true]), "啟動分割區、系統分割區、內部儲存空間、基頻與 EFS");
+        assert_eq!(
+            parts(Lang::En, &[true, true, true, true, true]),
+            "Boot partitions, system partitions, data partition, internal storage, modem and EFS"
+        );
+    }
+
+    #[test]
+    fn a_data_partition_of_a_newer_android_is_said_not_to_go_back() {
+        let older = BackupRefusal::OlderAndroid { was: "17".into(), now: "16".into() };
+        assert_eq!(
+            backup_refusal(HANS, &older, true),
+            "该备份的 data 分区来自 Android 17，本机当前为 Android 16，无法恢复到更低的 Android 版本。"
+        );
+        assert_eq!(
+            backup_refusal(Lang::En, &older, true),
+            "This backup's data partition is from Android 17, and this phone runs Android 16. An older Android can't read it, so it can't be restored."
+        );
+    }
 
 
+    #[test]
+    fn reasons_read_as_sentences() {
+        let pc = Source::Computer;
+        assert_eq!(refusal(HANS, &Refusal::OtherDevice("nezha".into()), "ishtar", pc, china()), "该更新包适用于 nezha，本机为 ishtar。");
+        assert_eq!(
+            refusal(HANS, &Refusal::Older { package: 1_770_000_000, installed: 1_778_243_655 }, "ishtar", pc, china()),
+            "该更新包的构建日期为 2026年2月2日，早于当前系统的 2026年5月8日。"
+        );
+        assert_eq!(
+            refusal(Lang::En, &Refusal::Older { package: 1_770_000_000, installed: 1_778_243_655 }, "ishtar", pc, china()),
+            "This package was built on February 2, 2026, before the current system, built on May 8, 2026."
+        );
+        assert_eq!(refusal(HANS, &Refusal::Battery { level: 12, charging: true }, "ishtar", pc, china()), "电量仅剩 12%，请充电至 15% 以上后重试。");
+        assert_eq!(
+            refusal(HANS, &Refusal::Pending(SnapshotState::Snapshotted), "ishtar", pc, china()),
+            "更新已写入，等待合并。请重启到系统，完成上一次更新后重试。"
+        );
+        assert_eq!(
+            refusal(Lang::En, &Refusal::Pending(SnapshotState::Snapshotted), "ishtar", pc, china()),
+            "Update written, waiting to merge. Reboot to the system to finish the last update, then try again."
+        );
+        assert_eq!(failure(HANS, &Failure::Engine(26), pc), ("更新包签名验证失败，请发送官方更新包。".into(), Some("错误代码：26".into())));
+        assert_eq!(failure(Lang::Hant, &Failure::Engine(26), pc), ("更新檔簽章驗證失敗，請傳送官方更新檔。".into(), Some("錯誤代碼：26".into())));
+        assert_eq!(failure(HANS, &Failure::Error("open ep0: busy".into()), pc).1.as_deref(), Some("open ep0: busy"));
+        assert_eq!(failure(HANS, &Failure::Script(1), pc), ("安装脚本运行失败，退出码为 1。".into(), None));
+        assert_eq!(refusal(HANS, &Refusal::Unsigned, "ishtar", pc, china()), "该刷机包未签名，请关闭「验证刷机包签名」后重试。");
+        assert_eq!(refusal(HANS, &Refusal::Unverified, "ishtar", pc, china()), "该刷机包未通过签名验证，请关闭「验证刷机包签名」后重试。");
+    }
 
-
-
+    #[test]
+    fn a_file_chosen_is_answered_with_choosing_another() {
+        let file = Source::File(Place::Storage);
+        assert_eq!(refusal(HANS, &Refusal::Unknown, "ishtar", file, china()), "无法识别该文件，请选择 A/B 完整更新包、刷机包或分区镜像。");
+        assert_eq!(
+            refusal(Lang::En, &Refusal::Unknown, "ishtar", file, china()),
+            "This file isn't recognized. Choose an A/B full OTA package, a flashable zip or a partition image."
+        );
+        assert_eq!(refusal(HANS, &Refusal::Incremental, "ishtar", file, china()), "无法安装增量更新包，请选择完整更新包。");
+        assert_eq!(failure(HANS, &Failure::Engine(26), file).0, "更新包签名验证失败，请选择官方更新包。");
+        assert_eq!(failure(HANS, &Failure::Changed, file).0, "文件在读取过程中被修改，请重新选择。");
+        let gone = "read /sdcard/Download/ota.zip: Input/output error (os error 5)";
+        assert_eq!(failure(HANS, &Failure::Unreadable(gone.into()), file), ("读取文件失败。".into(), Some(gone.into())));
+        let pulled = failure(HANS, &Failure::Unreadable(gone.into()), Source::File(Place::UsbDrive));
+        assert_eq!(pulled.0, "读取文件失败，请检查 U 盘连接后重试。", "a drive that came out is checked first");
+    }
 
 
 
@@ -1387,4 +1577,40 @@ mod tests {
     }
 
 
-}
+    #[test]
+    fn a_shell_tells_how_it_ended() {
+        assert_eq!(term_end(HANS, &TermEnd::Exited(0)), "shell 已退出，退出码 0");
+        assert_eq!(term_end(Lang::Hant, &TermEnd::Signalled(9)), "shell 已被訊號 9 終止");
+        assert_eq!(term_end(Lang::En, &TermEnd::Exited(127)), "The shell exited with code 127");
+    }
+
+    #[test]
+    fn every_language_writes_a_date_in_its_own_order_with_its_own_month() {
+        // The Xiaomi 13 Ultra's installed system, by its ro.build.date.utc.
+        let built = 1_778_243_655;
+        assert_eq!(date(Lang::Hant, built, china()), "2026年5月8日");
+        assert_eq!(date(Lang::Tr, built, china()), "8 Mayıs 2026");
+        assert_eq!(date(Lang::Ru, built, china()), "8 мая 2026 г.");
+        assert_eq!(date(Lang::De, built, china()), "8. Mai 2026");
+        assert_eq!(date(Lang::Fr, built, china()), "8 mai 2026");
+        assert_eq!(date(Lang::Pl, built, china()), "8 maja 2026");
+        assert_eq!(date(Lang::Ja, built, china()), "2026年5月8日");
+        for l in Lang::ALL {
+            let written = date(l, built, china());
+            assert!(written.contains("2026") && written.contains('8'), "{l:?} writes the year and the day: {written}");
+            let timed = datetime(l, built, china());
+            assert!(timed.contains(&written) && timed.contains(&clock(built, china())), "{l:?} writes the time with the date: {timed}");
+        }
+    }
+
+
+    #[test]
+    fn a_row_of_names_is_set_and_ended_as_its_language_does() {
+        assert_eq!(list(Lang::De, ["ART-Cache", "App-Daten"]), "ART-Cache, App-Daten", "German keeps its nouns' capitals");
+        assert_eq!(list(Lang::Ru, ["Кэш ART", "Данные приложений"]), "Кэш ART, данные приложений");
+        assert_eq!(list(Lang::Tr, ["ART önbelleği", "İndirilenler", "Isı kayıtları"]), "ART önbelleği, indirilenler, ısı kayıtları", "by Turkish's own small letters");
+        assert_eq!(list(Lang::Ja, ["ART キャッシュ", "アプリのデータ"]), "ART キャッシュ、アプリのデータ");
+        assert_eq!(users(Lang::Tr, &[0, 10]), "cihaz sahibi ve kullanıcı 10");
+        assert_eq!(users(Lang::Ru, &[0, 10, 999]), "владелец, пользователь 10 и пользователь 999");
+        assert_eq!(users(Lang::Fr, &[10]), "l’utilisateur 10");
+    }}

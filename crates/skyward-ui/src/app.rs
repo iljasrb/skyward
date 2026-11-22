@@ -20,8 +20,10 @@ use crate::settings::Settings;
 use crate::term::{self, Term, TermKey};
 use crate::theme::Theme;
 use crate::widgets::{self, Bar, Bolt, Cap, Layer, WlanMark};
+use anyhow::Context as _;
+use jiff::tz::TimeZone;
 use skyward_info::DeviceInfo;
-use skyward_install::{Downgrade, Event, ImageKind, Outcome, Reflash, Refusal, Stage};
+use skyward_install::{Downgrade, Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
 use skyward_net::download::{Failure, Progress};
 use skyward_net::github::{Build, Newest, Unanswered};
 use skyward_net::rom;
@@ -90,6 +92,8 @@ pub enum Screen {
     /// started.
     PartWork,
     TimeZone,
+    /// The time zones of one part of the world, to choose one.
+    TimeZones(Region),
     /// Saving the logs, as a bug report asks for them.
     Logs,
     /// Where an update the system installed stands, and merging it into
@@ -904,6 +908,8 @@ pub enum Switch {
     RespectChargeLimit,
     /// Show the password typed rather than a dot for each character.
     ShowPassword,
+    /// Keep the time zone the installed system is set to.
+    SystemTimeZone,
 }
 
 /// Whether a computer can reach adbd over the network joined, as the runtime last told it: adbd holds the
@@ -921,12 +927,19 @@ pub enum AdbWifi {
 pub const ADB_WIFI_PORT: u16 = 5555;
 
 /// What a backup can take, in the order the backup page lists it.
-pub const BACKUP_PARTS: [Text; 4] = [
+pub const BACKUP_PARTS: [Text; 5] = [
     S_BOOT_PARTITIONS,
     S_SYSTEM_PARTITIONS,
     S_DATA_PARTITION,
+    S_INTERNAL_STORAGE,
     S_MODEM_AND_EFS,
 ];
+
+/// Where the data partition's files and the users' own in internal storage
+/// are among [`BACKUP_PARTS`]: both are read and written only with every
+/// user's files open.
+pub const DATA_PART: usize = 2;
+pub const MEDIA_PART: usize = 3;
 
 /// A backup found in a place's Skyward/backups folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -947,7 +960,7 @@ pub struct Held {
     /// The bytes its files take.
     pub size: u64,
     /// Which of [`BACKUP_PARTS`] it holds.
-    pub parts: [bool; 4],
+    pub parts: [bool; 5],
     /// The phone it was made on, by its codename, the system it ran, as
     /// its version reads, and the slot it was made from.
     pub device: String,
@@ -1015,9 +1028,10 @@ pub enum BackupRefusal {
     /// This partition is not the size it was backed up at, as after an
     /// update.
     Resized(String),
-    /// The data partition has been made afresh since the backup, as a
-    /// factory reset makes it: the files backed up would not open in it.
-    DataReset,
+    /// The data partition was backed up on a newer Android than the phone
+    /// runs, which does not read its files: the release the backup was
+    /// made on, and the phone's.
+    OlderAndroid { was: String, now: String },
 }
 
 /// An entry of a folder, as the file manager lists it.
@@ -1385,6 +1399,22 @@ impl Pick {
             None => vec![Slot::A],
         }
     }
+
+    /// The slots an image this means goes to, in the place it goes: a
+    /// partition the phone has once, or a logical one, is in no slot of its
+    /// own; a phone without slots has one of each partition.
+    pub fn slots_for(self, place: FlashPlace, current: Option<Slot>) -> Vec<Slot> {
+        match (place, current) {
+            (FlashPlace::Single, _) | (FlashPlace::Logical, None) => Vec::new(),
+            (FlashPlace::Logical, Some(current)) => vec![current],
+            (FlashPlace::Slotted, Some(current)) => match self {
+                Pick::Current => vec![current],
+                Pick::Other => vec![current.other()],
+                Pick::Both => vec![Slot::A, Slot::B],
+            },
+            (FlashPlace::Slotted, None) => Vec::new(),
+        }
+    }
 }
 
 /// Where installing stands, as the installer last told.
@@ -1415,7 +1445,7 @@ pub enum Install {
     /// `overwriting` says whether the update writes over the running
     /// system.
     Updating { version: Option<String>, stage: Option<Stage>, overwriting: bool },
-    Flashing { partition: &'static str, stage: Option<Stage> },
+    Flashing { partition: String, stage: Option<Stage> },
     /// A zip with an install script waits for the user to agree to run it.
     ConfirmingScript,
     /// A system to install beside the installed one waits for the room its
@@ -1438,12 +1468,12 @@ pub enum Install {
 }
 
 /// What a failed install may have left broken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Damage {
     /// The update had begun writing over the running system.
     System,
     /// The image had begun going into this partition.
-    Partition(&'static str),
+    Partition(String),
     /// The install script had begun to run, and may have written to any
     /// partition.
     Script,
@@ -1455,7 +1485,7 @@ pub struct Choice {
     pub kind: ImageKind,
     pub size: u64,
     /// The partitions it fits, the likeliest first.
-    pub partitions: Vec<&'static str>,
+    pub partitions: Vec<FlashTarget>,
     /// Which of them is chosen.
     pub partition: usize,
     pub pick: Pick,
@@ -1537,20 +1567,260 @@ pub struct Fastboot {
 /// the order the page lists them; `None` keeps it on.
 pub const SCREEN_OFF: [Option<u64>; 7] = [Some(15_000), Some(30_000), Some(60_000), Some(120_000), Some(300_000), Some(600_000), None];
 
-/// The time zones the clock and the times on the pages can keep, in the
-/// order their page lists them: the name, the cities it covers, and the
-/// zone's name in the tz database.
-pub const TIME_ZONES: [(Text, Text, &str); 9] = [
-    (S_CHINA_STANDARD_TIME, S_BEIJING_SHANGHAI, "Asia/Shanghai"),
-    (S_HONG_KONG_TIME, S_HONG_KONG, "Asia/Hong_Kong"),
-    (S_TAIPEI_TIME, S_TAIPEI, "Asia/Taipei"),
-    (S_JAPAN_STANDARD_TIME, S_TOKYO, "Asia/Tokyo"),
-    (S_COORDINATED_UNIVERSAL_TIME, same!("UTC"), "UTC"),
-    (S_BRITISH_TIME, S_LONDON, "Europe/London"),
-    (S_CENTRAL_EUROPEAN_TIME, S_BERLIN_PARIS, "Europe/Berlin"),
-    (S_EASTERN_TIME, S_NEW_YORK, "America/New_York"),
-    (S_PACIFIC_TIME, S_LOS_ANGELES, "America/Los_Angeles"),
-];
+/// A part of the world the time zone page lists its zones under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    Americas,
+    EuropeAfrica,
+    /// Eleven zones of one country, which its people look for under it.
+    Russia,
+    Asia,
+    Oceania,
+}
+
+impl Region {
+    /// The regions, in the order the time zone page lists them.
+    pub const ALL: [Region; 5] = [Region::Americas, Region::EuropeAfrica, Region::Russia, Region::Asia, Region::Oceania];
+
+    pub fn name(self) -> Text {
+        match self {
+            Region::Americas => T_TIME_ZONE_REGION_AMERICAS,
+            Region::EuropeAfrica => T_TIME_ZONE_REGION_EUROPE_AFRICA,
+            Region::Russia => T_TIME_ZONE_REGION_RUSSIA,
+            Region::Asia => T_TIME_ZONE_REGION_ASIA,
+            Region::Oceania => T_TIME_ZONE_REGION_OCEANIA,
+        }
+    }
+}
+
+/// A time zone the clock and the times on the pages can keep.
+#[derive(Clone, Copy, Debug)]
+pub struct Zone {
+    pub name: Text,
+    /// The cities it is known by.
+    pub cities: Text,
+    /// Its name in the tz database, whose rules it keeps.
+    pub tz: &'static str,
+    /// The other names in the tz database whose places keep the same time
+    /// under the zone's name: a system set to one of them shows as the
+    /// zone, and keeps the rules of the name it is set to.
+    pub also: &'static [&'static str],
+    /// The part of the world its page lists it under; none for the one
+    /// zone that is no place's own.
+    pub region: Option<Region>,
+}
+
+const fn zone(region: Region, name: Text, cities: Text, tz: &'static str, also: &'static [&'static str]) -> Zone {
+    Zone { name, cities, tz, also, region: Some(region) }
+}
+
+/// The name of Coordinated Universal Time in the tz database.
+pub const UTC: &str = "UTC";
+
+/// The zone the clock keeps until the installed system's is known or
+/// another is chosen, by its name in the tz database.
+pub const FIRST_ZONE: &str = "Asia/Shanghai";
+
+/// Where the zone the tz database names `tz` is in [`TIME_ZONES`], by its
+/// own name or one of those that keep its time under its name.
+pub fn listed(tz: &str) -> Option<usize> {
+    TIME_ZONES.iter().position(|zone| zone.tz == tz || zone.also.contains(&tz))
+}
+
+/// The time zone the installed system is set to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemZone {
+    /// Its name in the tz database.
+    pub name: String,
+    pub rules: TimeZone,
+}
+
+impl SystemZone {
+    /// The zone the tz database names `name`, with the rules the recovery
+    /// carries for it.
+    pub fn named(name: &str) -> anyhow::Result<SystemZone> {
+        let rules = TimeZone::get(name).with_context(|| format!("the recovery carries no rules for the time zone {name:?}"))?;
+        Ok(SystemZone { name: name.to_string(), rules })
+    }
+}
+
+pub static TIME_ZONES: [Zone; 62] = {
+    use Region::{Americas, Asia, EuropeAfrica, Oceania, Russia};
+    [
+        zone(Americas, T_TIME_ZONE_NAME_HAWAII, T_TIME_ZONE_CITIES_HAWAII, "Pacific/Honolulu", &[]),
+        zone(Americas, T_TIME_ZONE_NAME_ALASKA, T_TIME_ZONE_CITIES_ALASKA, "America/Anchorage", &["America/Juneau", "America/Sitka", "America/Nome"]),
+        zone(Americas, T_TIME_ZONE_NAME_US_PACIFIC, T_TIME_ZONE_CITIES_US_PACIFIC, "America/Los_Angeles", &["America/Tijuana"]),
+        zone(Americas, T_TIME_ZONE_NAME_US_MOUNTAIN, T_TIME_ZONE_CITIES_US_MOUNTAIN, "America/Denver", &["America/Boise"]),
+        zone(Americas, T_TIME_ZONE_NAME_US_CENTRAL, T_TIME_ZONE_CITIES_US_CENTRAL, "America/Chicago", &["America/Menominee"]),
+        zone(Americas, T_TIME_ZONE_NAME_MEXICO, T_TIME_ZONE_CITIES_MEXICO, "America/Mexico_City", &["America/Monterrey", "America/Merida"]),
+        zone(Americas, T_TIME_ZONE_NAME_US_EASTERN, T_TIME_ZONE_CITIES_US_EASTERN, "America/New_York", &["America/Toronto", "America/Detroit"]),
+        zone(Americas, T_TIME_ZONE_NAME_COLOMBIA, T_TIME_ZONE_CITIES_COLOMBIA, "America/Bogota", &[]),
+        zone(Americas, T_TIME_ZONE_NAME_PERU, T_TIME_ZONE_CITIES_PERU, "America/Lima", &[]),
+        zone(Americas, T_TIME_ZONE_NAME_VENEZUELA, T_TIME_ZONE_CITIES_VENEZUELA, "America/Caracas", &[]),
+        zone(Americas, T_TIME_ZONE_NAME_AMAZON, T_TIME_ZONE_CITIES_AMAZON, "America/Manaus", &["America/Porto_Velho", "America/Boa_Vista", "America/Cuiaba", "America/Campo_Grande"]),
+        zone(Americas, T_TIME_ZONE_NAME_CHILE, T_TIME_ZONE_CITIES_CHILE, "America/Santiago", &[]),
+        zone(
+            Americas,
+            T_TIME_ZONE_NAME_BRASILIA,
+            T_TIME_ZONE_CITIES_BRASILIA,
+            "America/Sao_Paulo",
+            &["America/Bahia", "America/Fortaleza", "America/Recife", "America/Belem", "America/Maceio", "America/Araguaina", "America/Santarem"],
+        ),
+        zone(
+            Americas,
+            T_TIME_ZONE_NAME_ARGENTINA,
+            T_TIME_ZONE_CITIES_ARGENTINA,
+            "America/Argentina/Buenos_Aires",
+            &["America/Buenos_Aires", "America/Argentina/Cordoba", "America/Cordoba", "America/Argentina/Mendoza", "America/Mendoza"],
+        ),
+        zone(EuropeAfrica, T_TIME_ZONE_NAME_BRITAIN, T_TIME_ZONE_CITIES_BRITAIN, "Europe/London", &["Europe/Belfast", "Europe/Jersey", "Europe/Guernsey", "Europe/Isle_of_Man"]),
+        zone(
+            EuropeAfrica,
+            T_TIME_ZONE_NAME_CENTRAL_EUROPE,
+            T_TIME_ZONE_CITIES_CENTRAL_EUROPE,
+            "Europe/Berlin",
+            &[
+                "Europe/Paris",
+                "Europe/Rome",
+                "Europe/Madrid",
+                "Europe/Warsaw",
+                "Europe/Amsterdam",
+                "Europe/Brussels",
+                "Europe/Vienna",
+                "Europe/Zurich",
+                "Europe/Prague",
+                "Europe/Budapest",
+                "Europe/Stockholm",
+                "Europe/Oslo",
+                "Europe/Copenhagen",
+                "Europe/Belgrade",
+                "Europe/Zagreb",
+                "Europe/Ljubljana",
+                "Europe/Bratislava",
+                "Europe/Luxembourg",
+                "Europe/Malta",
+                "Europe/Monaco",
+                "Europe/Tirane",
+                "Europe/Sarajevo",
+                "Europe/Skopje",
+                "Europe/Podgorica",
+                "Europe/Vaduz",
+                "Europe/Andorra",
+                "Europe/San_Marino",
+                "Europe/Vatican",
+                "Europe/Busingen",
+                "Europe/Gibraltar",
+            ],
+        ),
+        zone(
+            EuropeAfrica,
+            T_TIME_ZONE_NAME_WEST_AFRICA,
+            T_TIME_ZONE_CITIES_WEST_AFRICA,
+            "Africa/Lagos",
+            &[
+                "Africa/Kinshasa",
+                "Africa/Luanda",
+                "Africa/Douala",
+                "Africa/Libreville",
+                "Africa/Niamey",
+                "Africa/Ndjamena",
+                "Africa/Brazzaville",
+                "Africa/Bangui",
+                "Africa/Malabo",
+                "Africa/Porto-Novo",
+            ],
+        ),
+        zone(
+            EuropeAfrica,
+            T_TIME_ZONE_NAME_EASTERN_EUROPE,
+            T_TIME_ZONE_CITIES_EASTERN_EUROPE,
+            "Europe/Kyiv",
+            &[
+                "Europe/Kiev",
+                "Europe/Athens",
+                "Europe/Helsinki",
+                "Europe/Bucharest",
+                "Europe/Sofia",
+                "Europe/Riga",
+                "Europe/Vilnius",
+                "Europe/Tallinn",
+                "Europe/Mariehamn",
+                "Asia/Nicosia",
+                "Europe/Nicosia",
+                "Europe/Uzhgorod",
+                "Europe/Zaporozhye",
+            ],
+        ),
+        zone(EuropeAfrica, T_TIME_ZONE_NAME_EGYPT, T_TIME_ZONE_CITIES_EGYPT, "Africa/Cairo", &[]),
+        zone(EuropeAfrica, T_TIME_ZONE_NAME_SOUTH_AFRICA, T_TIME_ZONE_CITIES_SOUTH_AFRICA, "Africa/Johannesburg", &["Africa/Maseru", "Africa/Mbabane"]),
+        zone(EuropeAfrica, T_TIME_ZONE_NAME_TURKEY, T_TIME_ZONE_CITIES_TURKEY, "Europe/Istanbul", &["Asia/Istanbul", "Turkey"]),
+        zone(
+            EuropeAfrica,
+            T_TIME_ZONE_NAME_EAST_AFRICA,
+            T_TIME_ZONE_CITIES_EAST_AFRICA,
+            "Africa/Nairobi",
+            &["Africa/Addis_Ababa", "Africa/Dar_es_Salaam", "Africa/Kampala", "Africa/Mogadishu", "Africa/Djibouti", "Africa/Asmara"],
+        ),
+        zone(Russia, T_TIME_ZONE_NAME_KALININGRAD, T_TIME_ZONE_CITIES_KALININGRAD, "Europe/Kaliningrad", &[]),
+        zone(Russia, T_TIME_ZONE_NAME_MOSCOW, T_TIME_ZONE_CITIES_MOSCOW, "Europe/Moscow", &["Europe/Kirov", "Europe/Volgograd", "W-SU"]),
+        zone(Russia, T_TIME_ZONE_NAME_SAMARA, T_TIME_ZONE_CITIES_SAMARA, "Europe/Samara", &["Europe/Astrakhan", "Europe/Saratov", "Europe/Ulyanovsk"]),
+        zone(Russia, T_TIME_ZONE_NAME_YEKATERINBURG, T_TIME_ZONE_CITIES_YEKATERINBURG, "Asia/Yekaterinburg", &[]),
+        zone(Russia, T_TIME_ZONE_NAME_OMSK, T_TIME_ZONE_CITIES_OMSK, "Asia/Omsk", &[]),
+        zone(Russia, T_TIME_ZONE_NAME_KRASNOYARSK, T_TIME_ZONE_CITIES_KRASNOYARSK, "Asia/Krasnoyarsk", &["Asia/Novosibirsk", "Asia/Novokuznetsk", "Asia/Barnaul", "Asia/Tomsk"]),
+        zone(Russia, T_TIME_ZONE_NAME_IRKUTSK, T_TIME_ZONE_CITIES_IRKUTSK, "Asia/Irkutsk", &[]),
+        zone(Russia, T_TIME_ZONE_NAME_YAKUTSK, T_TIME_ZONE_CITIES_YAKUTSK, "Asia/Yakutsk", &["Asia/Chita", "Asia/Khandyga"]),
+        zone(Russia, T_TIME_ZONE_NAME_VLADIVOSTOK, T_TIME_ZONE_CITIES_VLADIVOSTOK, "Asia/Vladivostok", &["Asia/Ust-Nera"]),
+        zone(Russia, T_TIME_ZONE_NAME_MAGADAN, T_TIME_ZONE_CITIES_MAGADAN, "Asia/Magadan", &["Asia/Sakhalin", "Asia/Srednekolymsk"]),
+        zone(Russia, T_TIME_ZONE_NAME_KAMCHATKA, T_TIME_ZONE_CITIES_KAMCHATKA, "Asia/Kamchatka", &["Asia/Anadyr"]),
+        zone(Asia, T_TIME_ZONE_NAME_ISRAEL, T_TIME_ZONE_CITIES_ISRAEL, "Asia/Jerusalem", &["Asia/Tel_Aviv", "Israel"]),
+        zone(Asia, T_TIME_ZONE_NAME_ARABIA, T_TIME_ZONE_CITIES_ARABIA, "Asia/Riyadh", &["Asia/Kuwait", "Asia/Qatar", "Asia/Bahrain", "Asia/Baghdad", "Asia/Aden"]),
+        zone(Asia, T_TIME_ZONE_NAME_IRAN, T_TIME_ZONE_CITIES_IRAN, "Asia/Tehran", &["Iran"]),
+        zone(Asia, T_TIME_ZONE_NAME_GULF, T_TIME_ZONE_CITIES_GULF, "Asia/Dubai", &["Asia/Muscat"]),
+        zone(Asia, T_TIME_ZONE_NAME_PAKISTAN, T_TIME_ZONE_CITIES_PAKISTAN, "Asia/Karachi", &[]),
+        zone(Asia, T_TIME_ZONE_NAME_UZBEKISTAN, T_TIME_ZONE_CITIES_UZBEKISTAN, "Asia/Tashkent", &["Asia/Samarkand"]),
+        zone(
+            Asia,
+            T_TIME_ZONE_NAME_KAZAKHSTAN,
+            T_TIME_ZONE_CITIES_KAZAKHSTAN,
+            "Asia/Almaty",
+            &["Asia/Qyzylorda", "Asia/Aqtobe", "Asia/Aqtau", "Asia/Atyrau", "Asia/Oral", "Asia/Qostanay"],
+        ),
+        zone(Asia, T_TIME_ZONE_NAME_INDIA, T_TIME_ZONE_CITIES_INDIA, "Asia/Kolkata", &["Asia/Calcutta"]),
+        zone(Asia, T_TIME_ZONE_NAME_NEPAL, T_TIME_ZONE_CITIES_NEPAL, "Asia/Kathmandu", &["Asia/Katmandu"]),
+        zone(Asia, T_TIME_ZONE_NAME_BANGLADESH, T_TIME_ZONE_CITIES_BANGLADESH, "Asia/Dhaka", &["Asia/Dacca"]),
+        zone(Asia, T_TIME_ZONE_NAME_MYANMAR, T_TIME_ZONE_CITIES_MYANMAR, "Asia/Yangon", &["Asia/Rangoon"]),
+        zone(Asia, T_TIME_ZONE_NAME_INDOCHINA, T_TIME_ZONE_CITIES_INDOCHINA, "Asia/Bangkok", &["Asia/Ho_Chi_Minh", "Asia/Saigon", "Asia/Phnom_Penh", "Asia/Vientiane"]),
+        zone(Asia, T_TIME_ZONE_NAME_INDONESIA_WESTERN, T_TIME_ZONE_CITIES_INDONESIA_WESTERN, "Asia/Jakarta", &["Asia/Pontianak"]),
+        zone(Asia, T_TIME_ZONE_NAME_CHINA, T_TIME_ZONE_CITIES_CHINA, "Asia/Shanghai", &["Asia/Chongqing", "Asia/Chungking", "Asia/Harbin", "PRC"]),
+        zone(Asia, T_TIME_ZONE_NAME_HONG_KONG, T_TIME_ZONE_CITIES_HONG_KONG, "Asia/Hong_Kong", &["Hongkong"]),
+        zone(Asia, T_TIME_ZONE_NAME_TAIPEI, T_TIME_ZONE_CITIES_TAIPEI, "Asia/Taipei", &["ROC"]),
+        zone(Asia, T_TIME_ZONE_NAME_SINGAPORE, T_TIME_ZONE_CITIES_SINGAPORE, "Asia/Singapore", &["Asia/Kuala_Lumpur", "Asia/Kuching", "Singapore"]),
+        zone(Asia, T_TIME_ZONE_NAME_PHILIPPINES, T_TIME_ZONE_CITIES_PHILIPPINES, "Asia/Manila", &[]),
+        zone(Asia, T_TIME_ZONE_NAME_INDONESIA_CENTRAL, T_TIME_ZONE_CITIES_INDONESIA_CENTRAL, "Asia/Makassar", &["Asia/Ujung_Pandang"]),
+        zone(Asia, T_TIME_ZONE_NAME_JAPAN, T_TIME_ZONE_CITIES_JAPAN, "Asia/Tokyo", &["Japan"]),
+        zone(Asia, T_TIME_ZONE_NAME_KOREA, T_TIME_ZONE_CITIES_KOREA, "Asia/Seoul", &["ROK"]),
+        zone(Asia, T_TIME_ZONE_NAME_INDONESIA_EASTERN, T_TIME_ZONE_CITIES_INDONESIA_EASTERN, "Asia/Jayapura", &[]),
+        zone(Oceania, T_TIME_ZONE_NAME_AUSTRALIA_WESTERN, T_TIME_ZONE_CITIES_AUSTRALIA_WESTERN, "Australia/Perth", &["Australia/West"]),
+        zone(Oceania, T_TIME_ZONE_NAME_AUSTRALIA_CENTRAL_STANDARD, T_TIME_ZONE_CITIES_AUSTRALIA_CENTRAL_STANDARD, "Australia/Darwin", &["Australia/North"]),
+        zone(Oceania, T_TIME_ZONE_NAME_AUSTRALIA_CENTRAL, T_TIME_ZONE_CITIES_AUSTRALIA_CENTRAL, "Australia/Adelaide", &["Australia/South", "Australia/Broken_Hill"]),
+        zone(Oceania, T_TIME_ZONE_NAME_AUSTRALIA_EASTERN_STANDARD, T_TIME_ZONE_CITIES_AUSTRALIA_EASTERN_STANDARD, "Australia/Brisbane", &["Australia/Queensland", "Australia/Lindeman"]),
+        zone(
+            Oceania,
+            T_TIME_ZONE_NAME_AUSTRALIA_EASTERN,
+            T_TIME_ZONE_CITIES_AUSTRALIA_EASTERN,
+            "Australia/Sydney",
+            &["Australia/Melbourne", "Australia/Canberra", "Australia/Hobart", "Australia/ACT", "Australia/NSW", "Australia/Victoria", "Australia/Tasmania"],
+        ),
+        zone(Oceania, T_TIME_ZONE_NAME_NEW_ZEALAND, T_TIME_ZONE_CITIES_NEW_ZEALAND, "Pacific/Auckland", &["NZ"]),
+        Zone {
+            name: T_TIME_ZONE_NAME_UTC,
+            cities: same!("UTC"),
+            tz: UTC,
+            also: &["Etc/UTC", "Etc/UCT", "UCT", "Etc/Universal", "Universal", "Etc/Zulu", "Zulu", "Etc/GMT", "GMT", "Etc/Greenwich", "Greenwich"],
+            region: None,
+        },
+    ]
+};
 
 /// What a control does when touched.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2003,9 +2273,21 @@ pub struct State {
     /// How long the screen stays on with nothing touched, by its place in
     /// [`SCREEN_OFF`].
     pub screen_off: usize,
-    /// The time zone the clock and the times on the pages keep, by its
-    /// place in [`TIME_ZONES`].
+    /// The clock and the times on the pages keep the time zone the
+    /// installed system is set to, where that is known.
+    pub follow_system_zone: bool,
+    /// The time zone chosen on its pages, by its place in [`TIME_ZONES`],
+    /// which the clock keeps while the system's is not followed or not
+    /// known.
     pub time_zone: usize,
+    /// The time zone the installed system is set to, as far as it is
+    /// known: read from the data partition once it opens, and until then
+    /// the one read at an earlier start, or the one the system is built to
+    /// start in.
+    pub system_zone: Option<SystemZone>,
+    /// The time, in Unix seconds and to the minute, at which the time zone
+    /// pages tell how far each zone is from UTC.
+    pub now: i64,
     pub vibrate: bool,
     /// How strongly the motor taps, from 0 at the slider's left end to 1
     /// at its right.
@@ -2055,7 +2337,7 @@ pub struct State {
     pub mounts: Result<Vec<MountRow>, String>,
     pub mount_failure: Option<MountFailure>,
     /// Which of [`BACKUP_PARTS`] a backup takes.
-    pub backup: [bool; 4],
+    pub backup: [bool; 5],
     /// Where a backup goes.
     pub backup_to: Place,
     pub compress: bool,
@@ -2067,7 +2349,7 @@ pub struct State {
     pub backups: Vec<BackupEntry>,
     /// The backup the restore page shows, as it was found, and which of its
     /// parts to restore.
-    pub restore: Option<(BackupEntry, [bool; 4])>,
+    pub restore: Option<(BackupEntry, [bool; 5])>,
     /// Backing up or restoring under way, or how it last ended.
     pub backup_job: Option<BackupJob>,
     /// Which logs to export: the recovery's, the kernel's.
@@ -2211,7 +2493,10 @@ impl Default for State {
             brightness: SLIDER_START,
             // Two minutes.
             screen_off: 3,
-            time_zone: 0,
+            follow_system_zone: true,
+            time_zone: listed(FIRST_ZONE).expect("the first zone is one listed"),
+            system_zone: None,
+            now: 0,
             vibrate: true,
             vibration: SLIDER_START,
             file_transfer: true,
@@ -2234,7 +2519,7 @@ impl Default for State {
             reflash: None,
             mounts: Ok(Vec::new()),
             mount_failure: None,
-            backup: [true, true, false, true],
+            backup: [true, true, false, false, true],
             backup_to: Place::Storage,
             compress: false,
             verify: true,
@@ -2305,6 +2590,40 @@ impl Default for State {
 }
 
 impl State {
+    /// The installed system's time zone, while the clock keeps it.
+    pub fn followed(&self) -> Option<&SystemZone> {
+        self.system_zone.as_ref().filter(|_| self.follow_system_zone)
+    }
+
+    /// The rules of the zone the clock and the times on the pages keep:
+    /// the installed system's while it is followed and known, and the one
+    /// chosen otherwise.
+    pub fn zone(&self) -> &TimeZone {
+        match self.followed() {
+            Some(system) => &system.rules,
+            None => fmt::rules(self.time_zone),
+        }
+    }
+
+    /// Where the zone the clock keeps is in [`TIME_ZONES`]; none for a
+    /// zone of the installed system's that is not listed.
+    pub fn zone_listed(&self) -> Option<usize> {
+        match self.followed() {
+            Some(system) => listed(&system.name),
+            None => Some(self.time_zone),
+        }
+    }
+
+    /// What the zone the clock keeps is called: its name where it is
+    /// listed, and otherwise the name the tz database gives it.
+    pub fn zone_name(&self) -> &str {
+        match (self.zone_listed(), self.followed()) {
+            (Some(at), _) => &**TIME_ZONES[at].name,
+            (None, Some(system)) => &system.name,
+            (None, None) => unreachable!("a zone chosen is one listed"),
+        }
+    }
+
     /// The key of the on-screen keyboard a finger holds down.
     pub fn key_held(&self) -> Option<Cap> {
         match self.held {
@@ -2447,7 +2766,7 @@ pub enum Effect {
     StopExtract,
     /// Write the image the installer holds to `partition` in the slots
     /// `pick` means.
-    Flash { partition: &'static str, pick: Pick },
+    Flash { partition: String, place: FlashPlace, pick: Pick },
     /// Stop waiting for the computer, for where an image goes, or for an
     /// update to be agreed to.
     Cancel,
@@ -2562,10 +2881,10 @@ pub enum Effect {
     /// a folder of their own in `place`, telling how it goes with
     /// [`App::backup_started`], [`App::backup_plan`], [`App::backup_at`]
     /// and [`App::backup_ended`].
-    Backup { parts: [bool; 4], place: Place, compress: bool, verify: bool, sparse: bool },
+    Backup { parts: [bool; 5], place: Place, compress: bool, verify: bool, sparse: bool },
     /// Restore the parts ticked of the backup in the folder `name` of
     /// `place`, telling how it goes as a backup does.
-    Restore { place: Place, name: String, parts: [bool; 4] },
+    Restore { place: Place, name: String, parts: [bool; 5] },
     /// Look for backups in the places that can be read, telling what is
     /// found with [`App::set_backups`].
     FindBackups { storage: bool, usb: bool, sdcard: bool },
@@ -3243,6 +3562,39 @@ pub struct App {
 }
 
 impl App {
+    /// The installed system is set to the time zone the tz database names
+    /// `name`: the clock keeps it while the system's zone is followed.
+    pub fn set_system_zone(&mut self, name: &str) -> anyhow::Result<()> {
+        let zone = SystemZone::named(name)?;
+        if self.state.system_zone.as_ref() != Some(&zone) {
+            self.state.system_zone = Some(zone);
+            self.refresh();
+        }
+        Ok(())
+    }
+
+    /// The time is `unix`, in Unix seconds. The time zone pages tell how
+    /// far each zone is from UTC now, to the minute, and are drawn again
+    /// when a zone's clocks go forward or back.
+    pub fn set_now(&mut self, unix: i64) {
+        let minute = unix - unix.rem_euclid(60);
+        if minute == self.state.now {
+            return;
+        }
+        let before = self.offsets();
+        self.state.now = minute;
+        if matches!(self.screen(), Screen::TimeZone | Screen::TimeZones(_)) && self.offsets() != before {
+            self.refresh();
+        }
+    }
+
+    /// How far from UTC each zone the time zone pages tell of is now.
+    fn offsets(&self) -> Vec<i32> {
+        let now = self.state.now;
+        let listed_zones = (0..TIME_ZONES.len()).map(|at| fmt::utc_offset_seconds(now, fmt::rules(at)));
+        listed_zones.chain(self.state.system_zone.iter().map(|system| fmt::utc_offset_seconds(now, &system.rules))).collect()
+    }
+
     pub fn new(start: Screen, w: u32, h: u32, px_per_dp: f32) -> Self {
         App {
             state: State::default(),
@@ -5898,7 +6250,7 @@ impl App {
                 let damage = match (&outcome, &*install) {
                     (Outcome::Failed(_), Install::Updating { overwriting: true, .. }) => Some(Damage::System),
                     (Outcome::Failed(_), Install::Flashing { partition, stage: Some(Stage::Flashing { done, .. }) }) if *done > 0 => {
-                        Some(Damage::Partition(partition))
+                        Some(Damage::Partition(partition.clone()))
                     }
                     (Outcome::Failed(_), Install::Scripting { running: true, .. }) => Some(Damage::Script),
                     _ => None,
@@ -6052,6 +6404,17 @@ impl App {
                 self.refresh();
                 return vec![Effect::AdbWifi(on)];
             }
+            // The zone the system's gave the clock stays as the one chosen,
+            // where it is one the pages list.
+            Action::Toggle(Switch::SystemTimeZone) => {
+                if self.state.follow_system_zone
+                    && let Some(at) = self.state.zone_listed()
+                {
+                    self.state.time_zone = at;
+                }
+                self.state.follow_system_zone = !self.state.follow_system_zone;
+                self.refresh();
+            }
             Action::Toggle(switch) => {
                 let on = match switch {
                     Switch::Vibrate => &mut self.state.vibrate,
@@ -6065,6 +6428,7 @@ impl App {
                     Switch::Wlan => unreachable!("the WLAN switch is turned above"),
                     Switch::AdbWifi => unreachable!("the adb over the network switch is turned above"),
                     Switch::RespectChargeLimit => &mut self.state.respect_charge_limit,
+                    Switch::SystemTimeZone => unreachable!("the system's time zone switch is turned above"),
                 };
                 *on = !*on;
                 let now_on = *on;
@@ -6359,6 +6723,7 @@ impl App {
             }
             Action::TimeZone(k) => {
                 self.state.time_zone = k;
+                self.state.follow_system_zone = false;
                 self.refresh();
             }
             Action::Language(l) => {
@@ -6378,7 +6743,7 @@ impl App {
             // All a backup holds is ticked to restore at first.
             Action::OpenBackup(i) => {
                 let Some(entry) = self.state.backups.get(i).cloned() else { return Vec::new() };
-                let parts = entry.held.as_ref().map_or([false; 4], |h| h.parts);
+                let parts = entry.held.as_ref().map_or([false; 5], |h| h.parts);
                 self.state.restore = Some((entry, parts));
                 self.state.asking_delete = false;
                 self.open(Screen::RestoreBackup);
@@ -7800,9 +8165,9 @@ impl App {
             }
             Confirm::Flash => {
                 if let Install::Choosing(choice) = &self.state.install {
-                    let Some(partition) = choice.partitions.get(choice.partition).copied() else { return fx };
-                    fx.push(Effect::Flash { partition, pick: choice.pick });
-                    self.state.install = Install::Flashing { partition, stage: None };
+                    let Some(partition) = choice.partitions.get(choice.partition).cloned() else { return fx };
+                    fx.push(Effect::Flash { partition: partition.name.clone(), place: partition.place, pick: choice.pick });
+                    self.state.install = Install::Flashing { partition: partition.name, stage: None };
                     self.refresh();
                 }
             }
@@ -8323,6 +8688,7 @@ mod tests {
             os_version: None,
             android: None,
             locale: None,
+            time_zone: None,
             security_patch: None,
             kernel: "5.15.178".into(),
             storage: Storage { total: 496_550_785_024, free: None },
@@ -9705,7 +10071,7 @@ mod tests {
         let mut app = sideloading(&f, &i);
         app.install(Event::Checking { size: 201_326_592 }, 0);
         let kind = ImageKind::Boot { kernel: true, ramdisk: skyward_install::Ramdisk::Recovery };
-        app.install(Event::Image { kind, size: 201_326_592, partitions: vec!["recovery", "vendor_boot"] }, 0);
+        app.install(Event::Image { kind, size: 201_326_592, partitions: vec![target("recovery"), target("vendor_boot")] }, 0);
         // The image lit the panel, so the user looks and taps past the wake
         // guard.
         tap_at(&mut app, &f, &i, Action::FlashPartition(1), 1000);
@@ -9713,13 +10079,13 @@ mod tests {
         let y = track.centre().1 - app.top().1;
         app.touch(Touch::Down(track.x + track.h / 2.0, y), &f, 1000);
         app.touch(Touch::Move(track.x + track.w, y), &f, 1000);
-        assert_eq!(app.touch(Touch::Up, &f, 1000), vec![Effect::Flash { partition: "vendor_boot", pick: Pick::Current }]);
-        assert_eq!(app.state.install, Install::Flashing { partition: "vendor_boot", stage: None });
+        assert_eq!(app.touch(Touch::Up, &f, 1000), vec![Effect::Flash { partition: "vendor_boot".into(), place: skyward_install::Place::Slotted, pick: Pick::Current }]);
+        assert_eq!(app.state.install, Install::Flashing { partition: "vendor_boot".into(), stage: None });
         app.install(Event::Progress(Stage::Flashing { done: 10, total: 40 }), 1000);
-        assert_eq!(app.state.install, Install::Flashing { partition: "vendor_boot", stage: Some(Stage::Flashing { done: 10, total: 40 }) });
+        assert_eq!(app.state.install, Install::Flashing { partition: "vendor_boot".into(), stage: Some(Stage::Flashing { done: 10, total: 40 }) });
         app.key(Key::Back, 1000);
         assert_eq!(app.screen(), Screen::Installing, "a partition being written keeps the page");
-        app.install(Event::Finished(Outcome::Flashed { partition: "vendor_boot", slots: vec![Slot::A, Slot::B] }), 1000);
+        app.install(Event::Finished(Outcome::Flashed { partition: "vendor_boot".into(), slots: vec![Slot::A, Slot::B] }), 1000);
         assert!(matches!(app.state.install, Install::Finished { damage: None, .. }), "a flash that worked broke nothing");
         assert_eq!(tap_at(&mut app, &f, &i, Action::RebootTo(Target::System), 2000), vec![Effect::Reboot(Target::System)]);
         app.key(Key::Back, 2000);
@@ -9734,7 +10100,7 @@ mod tests {
         let mut app = sideloading(&f, &i);
         app.install(Event::Checking { size: 4096 }, 0);
         let kind = ImageKind::Boot { kernel: true, ramdisk: skyward_install::Ramdisk::Recovery };
-        app.install(Event::Image { kind, size: 4096, partitions: vec!["boot", "recovery"] }, 0);
+        app.install(Event::Image { kind, size: 4096, partitions: vec![single("boot"), single("recovery")] }, 0);
         let choices = app.frame(&f, &i).hits.iter().filter(|h| matches!(h.action, Action::FlashSlots(_))).count();
         assert_eq!(choices, 0, "a phone without slots has nothing to choose between");
     }
@@ -9745,14 +10111,14 @@ mod tests {
         let mut app = sideloading(&f, &i);
         app.install(Event::Checking { size: 4096 }, 0);
         let kind = ImageKind::Boot { kernel: true, ramdisk: skyward_install::Ramdisk::Recovery };
-        app.install(Event::Image { kind, size: 4096, partitions: vec!["boot", "recovery"] }, 0);
+        app.install(Event::Image { kind, size: 4096, partitions: vec![target("boot"), target("recovery")] }, 0);
         tap_at(&mut app, &f, &i, Action::FlashPartition(0), 1000);
         tap_at(&mut app, &f, &i, Action::FlashSlots(Pick::Other), 1000);
         let track = app.frame(&f, &i).hits.iter().find(|h| h.action == Action::Confirm(Confirm::Flash)).unwrap().rect;
         let y = track.centre().1 - app.top().1;
         app.touch(Touch::Down(track.x + track.h / 2.0, y), &f, 1000);
         app.touch(Touch::Move(track.x + track.w, y), &f, 1000);
-        assert_eq!(app.touch(Touch::Up, &f, 1000), vec![Effect::Flash { partition: "boot", pick: Pick::Other }]);
+        assert_eq!(app.touch(Touch::Up, &f, 1000), vec![Effect::Flash { partition: "boot".into(), place: skyward_install::Place::Slotted, pick: Pick::Other }]);
     }
 
     #[test]
@@ -9795,11 +10161,11 @@ mod tests {
     fn an_image_that_failed_part_way_names_its_partition() {
         let (f, i) = (fonts(), info());
         let mut app = sideloading(&f, &i);
-        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: vec!["dtbo"] }, 0);
-        app.state.install = Install::Flashing { partition: "dtbo", stage: None };
+        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: vec![target("dtbo")] }, 0);
+        app.state.install = Install::Flashing { partition: "dtbo".into(), stage: None };
         app.install(Event::Progress(Stage::Flashing { done: 1 << 20, total: 4 << 20 }), 0);
         app.install(Event::Finished(Outcome::Failed(Failure::Disconnected)), 0);
-        assert!(matches!(app.state.install, Install::Finished { damage: Some(Damage::Partition("dtbo")), .. }));
+        assert!(matches!(app.state.install, Install::Finished { damage: Some(Damage::Partition(p)), .. } if p == "dtbo"));
     }
 
     #[test]
@@ -10603,12 +10969,12 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Settings, W, H, PPD);
         tap(&mut app, &f, &i, Action::Open(Screen::TimeZone));
-        assert_eq!(app.state.time_zone, 0, "China until another is chosen");
-        let london = TIME_ZONES.iter().position(|&(_, _, name)| name == "Europe/London").expect("London is listed");
+        assert_eq!(app.state.time_zone, listed(FIRST_ZONE).unwrap(), "China until another is chosen");
+        tap(&mut app, &f, &i, Action::Open(Screen::TimeZones(Region::EuropeAfrica)));
+        let london = listed("Europe/London").expect("London is listed");
         tap(&mut app, &f, &i, Action::TimeZone(london));
         assert_eq!(app.state.time_zone, london);
-        tap(&mut app, &f, &i, Action::TimeZone(0));
-        assert_eq!(app.state.time_zone, 0, "and China again");
+        assert!(!app.state.follow_system_zone, "a zone chosen is not the system's");
     }
 
     #[test]
@@ -10659,33 +11025,41 @@ mod tests {
     fn a_backup_takes_what_is_ticked_to_where_it_is_sent() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Backup, &f, &i);
-        assert_eq!(app.state.backup, [true, true, false, true]);
+        assert_eq!(app.state.backup, [true, true, false, false, true]);
         assert!(swipe(&mut app, &f, &i, Confirm::Backup).is_empty(), "internal storage waits for the data partition");
         assert_eq!(app.deadline(0), Some(TOAST_MS), "and says so");
         // The owner's files open first; another user's still wait.
         app.data_waiting(Some((10, Keys::Digits)));
-        let first = Effect::Backup { parts: [true, true, false, true], place: Place::Storage, compress: false, verify: true, sparse: true };
+        let first = Effect::Backup { parts: [true, true, false, false, true], place: Place::Storage, compress: false, verify: true, sparse: true };
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Backup), vec![first]);
         tap(&mut app, &f, &i, Action::BackupPart(2));
         assert!(swipe(&mut app, &f, &i, Confirm::Backup).is_empty(), "the data partition is backed up only with every user's files open");
         app.data_waiting(None);
         tap(&mut app, &f, &i, Action::BackupPart(0));
-        assert_eq!(app.state.backup, [false, true, true, true]);
+        assert_eq!(app.state.backup, [false, true, true, false, true]);
         tap(&mut app, &f, &i, Action::BackupTo(Place::UsbDrive));
         tap(&mut app, &f, &i, Action::Toggle(Switch::Compress));
         tap(&mut app, &f, &i, Action::Toggle(Switch::Verify));
         assert!(swipe(&mut app, &f, &i, Confirm::Backup).is_empty(), "no drive is plugged in");
         app.set_medium(Place::UsbDrive, Some(Medium::Shown));
-        let second = Effect::Backup { parts: [false, true, true, true], place: Place::UsbDrive, compress: true, verify: false, sparse: true };
+        let second = Effect::Backup { parts: [false, true, true, false, true], place: Place::UsbDrive, compress: true, verify: false, sparse: true };
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Backup), vec![second]);
-        for k in 1..4 {
+        for k in [1, 2, 4] {
             tap(&mut app, &f, &i, Action::BackupPart(k));
         }
         assert!(swipe(&mut app, &f, &i, Confirm::Backup).is_empty(), "nothing ticked, nothing backed up");
     }
 
     /// A backup found in `place`, made at `made`, holding `parts`.
-    fn found(place: Place, made: i64, parts: [bool; 4]) -> BackupEntry {
+    fn target(name: &str) -> FlashTarget {
+        FlashTarget { name: name.into(), place: skyward_install::Place::Slotted }
+    }
+
+    fn single(name: &str) -> FlashTarget {
+        FlashTarget { name: name.into(), place: skyward_install::Place::Single }
+    }
+
+    fn found(place: Place, made: i64, parts: [bool; 5]) -> BackupEntry {
         let held = Held {
             made,
             size: 6_200_000_000,
@@ -10694,7 +11068,7 @@ mod tests {
             system: Some("OS3.0.305.0.WMACNXM".into()),
             slot: Some(Slot::B),
         };
-        BackupEntry { place, name: fmt::stamp(made, 0), held: Ok(held) }
+        BackupEntry { place, name: fmt::stamp(made, State::default().zone()), held: Ok(held) }
     }
 
     #[test]
@@ -10703,7 +11077,7 @@ mod tests {
         let mut app = App::new(Screen::Home, W, H, PPD);
         assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Restore)), vec![Effect::FindBackups { storage: false, usb: false, sdcard: false }]);
         let unread = BackupEntry { place: Place::Storage, name: "20261021-150000".into(), held: Err("read backup.toml: not found".into()) };
-        let (old, new) = (found(Place::UsbDrive, 1_792_000_000, [true; 4]), found(Place::Storage, 1_792_348_260, [true; 4]));
+        let (old, new) = (found(Place::UsbDrive, 1_792_000_000, [true; 5]), found(Place::Storage, 1_792_348_260, [true; 5]));
         app.set_backups(vec![unread.clone(), old.clone(), new.clone()]);
         assert_eq!(app.state.backups, [new, old, unread]);
         let opens = app.frame(&f, &i).hits.iter().filter(|h| matches!(h.action, Action::OpenBackup(_))).count();
@@ -10737,13 +11111,13 @@ mod tests {
         tap(&mut app, &f, &i, Action::Open(Screen::Backup));
         app.state.backup_to = Place::SdCard;
         app.set_medium(Place::SdCard, Some(Medium::Shown));
-        app.state.backup = [true; 4];
+        app.state.backup = [true; 5];
         app.state.data = Data::Open;
         assert!(matches!(swipe(&mut app, &f, &i, Confirm::Backup).as_slice(), [Effect::Backup { place: Place::SdCard, .. }]));
 
         let mut app = opened(Screen::Restore, &f, &i);
         app.state.data = Data::Open;
-        app.set_backups(vec![found(Place::SdCard, 1_792_348_260, [true; 4])]);
+        app.set_backups(vec![found(Place::SdCard, 1_792_348_260, [true; 5])]);
         tap(&mut app, &f, &i, Action::OpenBackup(0));
         assert!(matches!(swipe(&mut app, &f, &i, Confirm::Restore).as_slice(), [Effect::Restore { place: Place::SdCard, .. }]));
         assert_eq!(app.state.restore.as_ref().map(|r| r.0.place), Some(Place::SdCard));
@@ -10754,21 +11128,21 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Restore, &f, &i);
         assert!(app.frame(&f, &i).hits.is_empty(), "nothing found, nothing to open");
-        app.set_backups(vec![found(Place::Storage, 1_792_348_260, [true, true, false, true])]);
+        app.set_backups(vec![found(Place::Storage, 1_792_348_260, [true, true, false, false, true])]);
         tap(&mut app, &f, &i, Action::OpenBackup(0));
         assert_eq!(app.screen(), Screen::RestoreBackup);
         let parts: Vec<Action> =
             app.frame(&f, &i).hits.iter().map(|h| h.action).filter(|a| matches!(a, Action::RestorePart(_))).collect();
-        assert_eq!(parts, [Action::RestorePart(0), Action::RestorePart(1), Action::RestorePart(3)], "only what the backup holds");
+        assert_eq!(parts, [Action::RestorePart(0), Action::RestorePart(1), Action::RestorePart(4)], "only what the backup holds");
         tap(&mut app, &f, &i, Action::RestorePart(1));
-        assert_eq!(app.state.restore.as_ref().map(|r| r.1), Some([true, false, false, true]));
-        let name = fmt::stamp(1_792_348_260, 0);
+        assert_eq!(app.state.restore.as_ref().map(|r| r.1), Some([true, false, false, false, true]));
+        let name = fmt::stamp(1_792_348_260, State::default().zone());
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Restore), vec![Effect::Restore {
             place: Place::Storage,
             name: name.clone(),
-            parts: [true, false, false, true]
+            parts: [true, false, false, false, true]
         }]);
-        for k in [0, 3] {
+        for k in [0, 4] {
             tap(&mut app, &f, &i, Action::RestorePart(k));
         }
         assert!(swipe(&mut app, &f, &i, Confirm::Restore).is_empty(), "nothing ticked, nothing restored");
@@ -10780,20 +11154,20 @@ mod tests {
     fn a_data_backup_is_restored_only_with_every_users_files_open() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Restore, &f, &i);
-        app.set_backups(vec![found(Place::Storage, 1_792_348_260, [false, false, true, false])]);
+        app.set_backups(vec![found(Place::Storage, 1_792_348_260, [false, false, true, false, false])]);
         tap(&mut app, &f, &i, Action::OpenBackup(0));
         assert!(swipe(&mut app, &f, &i, Confirm::Restore).is_empty());
         assert_eq!(app.deadline(0), Some(TOAST_MS), "the page says to decrypt first");
         app.data_waiting(None);
         let fx = swipe(&mut app, &f, &i, Confirm::Restore);
-        assert!(matches!(&fx[..], [Effect::Restore { parts: [false, false, true, false], .. }]), "{fx:?}");
+        assert!(matches!(&fx[..], [Effect::Restore { parts: [false, false, true, false, false], .. }]), "{fx:?}");
     }
 
     #[test]
     fn a_backup_made_on_another_phone_is_not_restored_here() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Restore, &f, &i);
-        let mut other = found(Place::Storage, 1_792_348_260, [true; 4]);
+        let mut other = found(Place::Storage, 1_792_348_260, [true; 5]);
         other.held.as_mut().unwrap().device = "aurora".into();
         let unread = BackupEntry { place: Place::Storage, name: "20261021-150000".into(), held: Err("read backup.toml: not found".into()) };
         app.set_backups(vec![other, unread]);
@@ -10810,7 +11184,7 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Restore, &f, &i);
         app.data_waiting(None);
-        let entry = found(Place::Storage, 1_792_348_260, [true; 4]);
+        let entry = found(Place::Storage, 1_792_348_260, [true; 5]);
         app.set_backups(vec![entry.clone()]);
         tap(&mut app, &f, &i, Action::OpenBackup(0));
         assert!(app.frame(&f, &i).hits.iter().all(|h| h.action != Action::Confirm(Confirm::DeleteBackup)), "asked for first");
@@ -10828,7 +11202,7 @@ mod tests {
         let mut app = App::new(Screen::Home, W, H, PPD);
         app.set_medium(Place::UsbDrive, Some(Medium::Shown));
         assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Restore)), vec![Effect::FindBackups { storage: false, usb: true, sdcard: false }]);
-        app.set_backups(vec![found(Place::UsbDrive, 1_792_348_260, [true; 4])]);
+        app.set_backups(vec![found(Place::UsbDrive, 1_792_348_260, [true; 5])]);
         tap(&mut app, &f, &i, Action::OpenBackup(0));
         assert_eq!(app.set_medium(Place::UsbDrive, None), vec![Effect::FindBackups { storage: false, usb: false, sdcard: false }]);
         assert_eq!((app.screen(), app.state.restore.clone()), (Screen::Restore, None));
@@ -10858,7 +11232,7 @@ mod tests {
     fn a_restore_checks_its_backup_first_and_goes_on_to_its_end_once_writing() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Restore, &f, &i);
-        app.set_backups(vec![found(Place::Storage, 1_792_348_260, [true; 4])]);
+        app.set_backups(vec![found(Place::Storage, 1_792_348_260, [true; 5])]);
         tap(&mut app, &f, &i, Action::OpenBackup(0));
         app.backup_started(true, Place::Storage, true);
         app.backup_plan(vec![("vendor_boot".into(), 200), ("data".into(), 800)]);
@@ -11502,7 +11876,7 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = in_sdcard(&f, &i);
         tap(&mut app, &f, &i, Action::OpenEntry(1));
-        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: vec!["dtbo"] }, 0);
+        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: vec![target("dtbo")] }, 0);
         assert_eq!(app.key(Key::Back, 1000), vec![Effect::Cancel]);
         assert_eq!(app.screen(), Screen::Files);
         assert!(tap_at(&mut app, &f, &i, Action::OpenEntry(1), 2000).is_empty());
@@ -12573,15 +12947,15 @@ mod tests {
         press(&mut app, Key::Power, 0);
         app.install(Event::Checking { size: 1 << 20 }, 10);
         assert!(!app.display_on(), "reading the package does not light it");
-        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: vec!["dtbo"] }, 20);
+        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: vec![target("dtbo")] }, 20);
         assert!(app.display_on(), "an image waiting for its partition does");
         app.tick(20 + 520);
         assert_eq!(app.deadline(20 + 520), Some(20 + DIMS));
-        app.state.install = Install::Flashing { partition: "dtbo", stage: None };
+        app.state.install = Install::Flashing { partition: "dtbo".into(), stage: None };
         press(&mut app, Key::Power, 500);
         app.install(Event::Progress(Stage::Flashing { done: 1, total: 2 }), 510);
         assert!(!app.display_on(), "progress does not");
-        app.install(Event::Finished(Outcome::Flashed { partition: "dtbo", slots: vec![Slot::A] }), 520);
+        app.install(Event::Finished(Outcome::Flashed { partition: "dtbo".into(), slots: vec![Slot::A] }), 520);
         assert!(app.display_on(), "the end does");
     }
 

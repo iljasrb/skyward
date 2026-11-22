@@ -9,6 +9,9 @@ default = []
 # The Root page and the root methods it asks for.
 roots = ["dep:skyward-root"]
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = { workspace = true }
 ab_glyph = "0.2.32"

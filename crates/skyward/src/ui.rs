@@ -45,6 +45,7 @@ use skyward_ui::app::{
     DATA_OPENING, DATA_PARTITION, INSTALL_UNFINISHED, SD_CARD, USB_DRIVE, rom_downloaded,
 };
 use crate::charging;
+use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::Keeper;
 use skyward_ui::surface::kms::KmsSurface;
 use skyward_ui::{Canvas, Fonts, Lang, Surface};
@@ -199,17 +200,17 @@ fn power(target: Target) -> Result<()> {
 }
 
 /// File transfer: the service offering internal storage to a computer over
-/// USB, whether it offers the storage now, and the zone, by its place in
-/// the settings, it tells the times of files in.
+/// USB, whether it offers the storage now, and the zone it tells the times
+/// of files in.
 struct Transfer {
     service: skyward_mtp::Service,
     offered: bool,
-    zone: usize,
+    zone: TimeZone,
 }
 
 impl Transfer {
     /// Serve file transfer; the port offers it from when it next rests.
-    fn start(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo, zone: usize) -> Result<Transfer> {
+    fn start(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo, zone: &TimeZone) -> Result<Transfer> {
         let device = skyward_mtp::Device {
             manufacturer: cfg.device.brand.clone(),
             model: info.model.clone(),
@@ -218,9 +219,9 @@ impl Transfer {
             name: info.model.clone(),
             battery: Box::new(|| skyward_info::battery_now().ok().flatten().map(|b| b.level)),
         };
-        let service = skyward_mtp::Service::start(device, skyward_ui::fmt::rules(zone).clone())?;
+        let service = skyward_mtp::Service::start(device, zone.clone())?;
         skyward_sys::usb::set_mtp(true);
-        Ok(Transfer { service, offered: false, zone })
+        Ok(Transfer { service, offered: false, zone: zone.clone() })
     }
 
     /// Offer internal storage, named for the computer in `lang`, or take it
@@ -247,7 +248,7 @@ impl Transfer {
 
 /// Start file transfer where its switch is on, saying on the page why where
 /// it does not.
-fn start_transfer(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo, app: &mut App, zone: usize) -> Option<Transfer> {
+fn start_transfer(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo, app: &mut App, zone: &TimeZone) -> Option<Transfer> {
     if !app.state.file_transfer {
         return None;
     }
@@ -380,7 +381,7 @@ fn in_place(place: Place, path: &str) -> PathBuf {
 /// what update_engine wrote while it last installed an update and what the
 /// last install script wrote, and the kernel's. Each file is owned as a
 /// copy into the folder would be. Gives the folder.
-fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: usize) -> Result<PathBuf> {
+fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &TimeZone) -> Result<PathBuf> {
     let there = into.ancestors().find(|p| p.exists()).context("the root is always there")?;
     let ownership = ownership(there)?;
     let folder = into.join(skyward_ui::fmt::stamp(unix_now()?, zone));
@@ -411,7 +412,7 @@ fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: usize) -> Result
 /// taken: into the gallery's screenshots where internal storage is open, as
 /// `storage` says, and otherwise into the recovery's own memory until it
 /// opens. Each is made as the system makes what it saves there.
-fn save_screenshot(frame: &Canvas, storage: bool, zone: usize) -> Result<Shot> {
+fn save_screenshot(frame: &Canvas, storage: bool, zone: &TimeZone) -> Result<Shot> {
     let (folder, shot) = match storage {
         true => (Path::new(skyward_crypto::data::SDCARD).join(SCREENSHOTS), Shot::Album),
         false => (PathBuf::from(HELD_SCREENSHOTS), Shot::Held),
@@ -536,7 +537,7 @@ fn backup_end(end: backup::End) -> BackupEnd {
             backup::Refusal::Update(state) => BackupRefusal::Update(state),
             backup::Refusal::OtherPhone(device) => BackupRefusal::OtherPhone(device),
             backup::Refusal::Resized(name) => BackupRefusal::Resized(name),
-            backup::Refusal::DataReset => BackupRefusal::DataReset,
+            backup::Refusal::OlderAndroid { was, now } => BackupRefusal::OlderAndroid { was, now },
         }),
         backup::End::Failed(why) => BackupEnd::Failed(why),
     }
@@ -921,9 +922,29 @@ fn left_for(asked: &bcb::Bcb) -> Option<Target> {
     }
 }
 
-/// The time of day for the status bar, in the zone the settings chose.
-fn clock(zone: usize) -> Result<String> {
-    Ok(skyward_ui::fmt::clock(unix_now()?, zone))
+/// Tell the pages which time zone the installed system is set to, where
+/// one is named: `kept`, the one init keeps in the data partition, and
+/// else the one the system is built to start in. A name the recovery
+/// carries no rules for goes to the kernel log, and the clock stays in the
+/// zone it keeps.
+fn follow_system_zone(app: &mut App, kept: Option<&str>, info: &skyward_info::DeviceInfo) -> Result<()> {
+    let Some(name) = kept.or(info.time_zone.as_deref()) else { return Ok(()) };
+    match app.set_system_zone(name) {
+        Ok(()) => skyward_sys::kmsg(&format!("the installed system keeps the time zone {name}")),
+        Err(e) => skyward_sys::kmsg(&format!("the installed system's time zone is not followed: {e:#}")),
+    }
+}
+
+/// The time zone init keeps in the data partition, once that is mounted.
+/// One that cannot be read goes to the kernel log, and counts as none.
+fn kept_time_zone() -> Result<Option<String>> {
+    match skyward_info::kept_time_zone(Path::new(skyward_crypto::data::MOUNT)) {
+        Ok(zone) => Ok(zone),
+        Err(e) => {
+            skyward_sys::kmsg(&format!("the time zone the installed system keeps was not read: {e:#}"))?;
+            Ok(None)
+        }
+    }
 }
 
 /// Tell the kernel log how the data partition was mounted, where opening
@@ -1289,6 +1310,13 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
     let locale = request.locale.as_deref().or(info.locale.as_deref());
     let named = locale.map(Lang::for_locale).transpose()?;
     app.take_settings(kept.settings(), named);
+    // The clock follows the time zone the installed system was last seen
+    // set to, or else the one it is built to start in, until the data
+    // partition opens and tells which it is set to now.
+    if app.state.system_zone.is_none() {
+        follow_system_zone(&mut app, None, &info)?;
+    }
+    app.set_now(unix_now()?);
     // The limit the system kept when the data partition was last open, which
     // is all there is until it opens again.
     if let Some(cache) = &charge_cache
@@ -1306,7 +1334,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
     // File transfer runs while its switch is on, and offers internal
     // storage while that is open; one that does not start says why on
     // screen, and the recovery carries on.
-    let zone_now = app.state.time_zone;
+    let zone_now = app.state.zone();
     let mut transfer: Option<Transfer> = if matches!(request.work, Work::Sideload { .. } | Work::Rescue) {
         // The computer is here to send a package, not to read storage: file
         // transfer would reconfigure the port under the install.
@@ -1612,7 +1640,9 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                 other => unreachable!("time passing asks for nothing but the motor, not {other:?}"),
             }
         }
-        let time = clock(app.state.time_zone)?;
+        let unix = unix_now()?;
+        app.set_now(unix);
+        let time = skyward_ui::fmt::clock(unix, app.state.zone());
         if time != shown_clock {
             shown_clock = time;
             app.redraw();
@@ -1883,7 +1913,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                     // The port is the pages' again: file transfer comes back
                     // where its switch is on.
                     if transfer.is_none() {
-                        let zone = app.state.time_zone;
+                        let zone = app.state.zone();
                         transfer = start_transfer(cfg, &info, &mut app, zone);
                     }
                     // A sideload or an update the system asked for is done
@@ -1953,6 +1983,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                         }
                         closed = opening.closed;
                         show_closed(&mut app, &closed)?;
+                        follow_system_zone(&mut app, kept_time_zone()?.as_deref(), &info)?;
                     }
                     wipe::Event::Ended(outcome) => {
                         let said = outcome.as_ref().map_or_else(wipe::said, |_| "done".to_string());
@@ -2470,6 +2501,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                     }
                     closed = opening.closed;
                     show_closed(&mut app, &closed)?;
+                    follow_system_zone(&mut app, kept_time_zone()?.as_deref(), &info)?;
                     // The system keeps its charge limit on the data partition;
                     // keep what it says for a start that does not open it.
                     if let Some(db) = &charge_db {
@@ -2681,7 +2713,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                     // saved; one that cannot be is the page's to report.
                     Effect::Screenshot { storage } => {
                         let t0 = Instant::now();
-                        let saved = save_screenshot(&screen, storage, app.state.time_zone).map_err(|e| format!("{e:#}"));
+                        let saved = save_screenshot(&screen, storage, app.state.zone()).map_err(|e| format!("{e:#}"));
                         eprintln!("screenshot {saved:?} in {} ms", t0.elapsed().as_millis());
                         app.screenshot_saved(saved, now);
                     }
@@ -2723,9 +2755,9 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                             e.stop();
                         }
                     }
-                    Effect::Flash { partition, pick } => {
+                    Effect::Flash { partition, place, pick } => {
                         let slot = skyward_vab::current_slot()?;
-                        installer.as_ref().context("no installer holds an image")?.flash(partition, pick.slots(slot));
+                        installer.as_ref().context("no installer holds an image")?.flash(partition, pick.slots_for(place, slot));
                     }
                     // The run carries its own key, and writes nothing but
                     // boot; the phone's partitions it reads and writes are
@@ -2765,7 +2797,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                                 partition_dir: PathBuf::from("/dev/block/by-name"),
                                 storage: PathBuf::from(skyward_crypto::data::SDCARD),
                                 private: PathBuf::from("/data/local/tmp/skyward-root"),
-                                stamp: skyward_ui::fmt::stamp(unix_now()?, app.state.time_zone),
+                                stamp: skyward_ui::fmt::stamp(unix_now()?, app.state.zone()),
                             };
                             skyward_sys::kmsg(&format!("apatch: patching {} slot(s)", options.slots.len()))?;
                             crate::apatch::Worker::start(options)
@@ -2855,7 +2887,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                                 source,
                                 installed,
                                 kmi: cfg.ksu.kmi.clone(),
-                                stamp: skyward_ui::fmt::stamp(unix_now()?, app.state.time_zone),
+                                stamp: skyward_ui::fmt::stamp(unix_now()?, app.state.zone()),
                             };
                             skyward_sys::kmsg(&format!("ksu: patching {} slot(s) with {}", task.slots.len(), task.flavor.id()))?;
                             crate::ksu::Worker::start(task, servers.clone())
@@ -2900,7 +2932,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                                 slots: pick.slots(Some(current)),
                                 battery,
                                 plugin,
-                                stamp: skyward_ui::fmt::stamp(unix_now()?, app.state.time_zone),
+                                stamp: skyward_ui::fmt::stamp(unix_now()?, app.state.zone()),
                             };
                             skyward_sys::kmsg(&format!("kernel: installing {} slot(s)", task.slots.len()))?;
                             crate::kernel::Worker::start(task, servers.clone())
@@ -3094,7 +3126,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                         let made = unix_now()?;
                         let task = backup::BackupTask {
                             parts,
-                            stamp: skyward_ui::fmt::stamp(made, app.state.time_zone),
+                            stamp: skyward_ui::fmt::stamp(made, app.state.zone()),
                             into,
                             ownership,
                             compress,
@@ -3105,7 +3137,8 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                             device: cfg.device.codename.clone(),
                             system: info.os_version.clone(),
                             efs: cfg.backup.efs.clone(),
-                            skipped: backup::data_skipped(&cfg.backup.data_skipped),
+                            android: info.android.clone(),
+                            skipped: cfg.backup.data_skipped.clone(),
                         };
                         backuper = Some(backup::Worker::start(backup::Task::Backup(task))?);
                         app.backup_started(false, place, verify);
@@ -3126,7 +3159,8 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                             parts,
                             device: cfg.device.codename.clone(),
                             efs: cfg.backup.efs.clone(),
-                            skipped: backup::data_skipped(&cfg.backup.data_skipped),
+                            android: info.android.clone(),
+                            skipped: cfg.backup.data_skipped.clone(),
                             detach: detach(programs.to_vec()),
                         };
                         backuper = Some(backup::Worker::start(backup::Task::Restore(task))?);
@@ -3234,7 +3268,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                             true => Path::new(skyward_crypto::data::SDCARD).join(STORAGE_LOGS),
                             false => PathBuf::from(TMP_LOGS),
                         };
-                        match export_logs(recovery, kernel, &into, app.state.time_zone) {
+                        match export_logs(recovery, kernel, &into, app.state.zone()) {
                             Ok(folder) => app.report(&skyward_ui::fmt::exported(app.state.lang, &folder.display().to_string()), now),
                             Err(e) => app.report(&skyward_ui::fmt::export_failed(app.state.lang, &format!("{e:#}")), now),
                         }
@@ -3318,7 +3352,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                     Effect::FileTransfer(on) => {
                         let rests = !fastboot && !sideloading;
                         match (on, transfer.take()) {
-                            (true, None) => match Transfer::start(cfg, &info, app.state.time_zone) {
+                            (true, None) => match Transfer::start(cfg, &info, app.state.zone()) {
                                 Ok(t) => {
                                     transfer = Some(t);
                                     if rests
@@ -3356,9 +3390,9 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
             Some(t) => {
                 let offer = app.state.data.storage_open() && eraser.is_none() && installer.is_none();
                 t.offer(offer, app.state.lang).and_then(|()| {
-                    if t.zone != app.state.time_zone {
-                        t.service.set_zone(skyward_ui::fmt::rules(app.state.time_zone).clone())?;
-                        t.zone = app.state.time_zone;
+                    if &t.zone != app.state.zone() {
+                        t.zone = app.state.zone().clone();
+                        t.service.set_zone(t.zone.clone())?;
                     }
                     Ok(())
                 })

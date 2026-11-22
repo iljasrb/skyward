@@ -99,28 +99,53 @@ fn main() {
     fs::write(Path::new(&out).join("strings.rs"), legacy(&catalogs, reference).to_string()).unwrap();
 }
 
-/// The texts the fork's pages name by key, from the `fork` table of every
-/// language: one constant for each, holding it in each language.
+/// The texts the fork's pages name by key: the `fork` table's in the names
+/// the fork has always called them by, and the time zone pages' from their
+/// own tables, each holding its text in every language.
 fn legacy(catalogs: &[Catalog], reference: &Catalog) -> TokenStream {
     let mut constants = Vec::new();
     for path in reference.messages.keys() {
-        let [table, key] = path.as_slice() else { continue };
-        if table != "fork" {
+        let names: Vec<&str> = path.iter().map(String::as_str).collect();
+        let (name, fork) = match names.as_slice() {
+            ["fork", key] => {
+                // A key a language file holds as `k_and` is a word the code
+                // cannot name; the pages still call it `S_AND`. A key that
+                // starts with a digit keeps its prefix, as `S_K_8_...` is
+                // what they call it.
+                let key = key.strip_prefix("k_").filter(|rest| rest.starts_with(|c: char| c.is_alphabetic())).unwrap_or(key);
+                (format_ident!("S_{}", key.to_uppercase()), true)
+            }
+            [table, key] => (format_ident!("T_{}_{}", table.to_uppercase(), key.to_uppercase()), false),
+            [table, section, key] => (format_ident!("T_{}_{}_{}", table.to_uppercase(), section.to_uppercase(), key.to_uppercase()), false),
+            _ => continue,
+        };
+        let texts: Option<Vec<&str>> = catalogs
+            .iter()
+            .map(|catalog| match &catalog.messages[path] {
+                Message::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let Some(texts) = texts else {
+            // Only the fork's own table is held to having the pages' texts;
+            // the others carry what the pages name of them.
+            assert!(!fork, "{}.toml: `{}` is to be a text", reference.name, path.join("."));
             continue;
-        }
-        // A key a language file holds as `k_and` is a word the code cannot
-        // name; the pages still call it `S_AND`. A key that starts with a
-        // digit keeps its prefix, as `S_K_8_...` is what they call it.
-        let key = key.strip_prefix("k_").filter(|rest| rest.starts_with(|c: char| c.is_alphabetic())).unwrap_or(key);
-        let name = format_ident!("S_{}", key.to_uppercase());
-        let texts = catalogs.iter().map(|catalog| match &catalog.messages[path] {
-            Message::Text(text) => text.as_str(),
-            _ => panic!("{}.toml: `{}` is to be a text", catalog.name, path.join(".")),
-        });
+        };
         constants.push(quote! {
             pub const #name: &crate::lang::Msg = &crate::lang::Msg::new([#(#texts),*]);
         });
     }
+    let flags: Vec<bool> = catalogs
+        .iter()
+        .map(|catalog| match catalog.messages.get(&vec!["list".to_string(), "lowercase_after_first".to_string()]) {
+            Some(Message::Flag(flag)) => *flag,
+            _ => false,
+        })
+        .collect();
+    constants.push(quote! {
+        pub const T_LIST_LOWERCASE_AFTER_FIRST: [bool; crate::lang::Lang::COUNT] = [#(#flags),*];
+    });
     quote! { #(#constants)* }
 }
 

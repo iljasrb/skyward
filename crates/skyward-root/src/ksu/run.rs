@@ -413,7 +413,7 @@ impl<'a> Run<'a> {
         let mut head = vec![0u8; HEADER];
         let read = file.read(&mut head)?;
         head.truncate(read);
-        image::detect(file, &head)?.with_context(|| "no image this recovery writes")
+        image::detect(file, &head)
     }
 
     fn told(&mut self, stage: Stage) {

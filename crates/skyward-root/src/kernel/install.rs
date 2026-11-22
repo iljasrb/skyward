@@ -205,8 +205,8 @@ impl<'a> Run<'a> {
         let read = file.read(&mut head).map_err(|e| Stop::Why(e.into()))?;
         head.truncate(read);
         match image::detect(&mut file, &head).map_err(Stop::Why)? {
-            Some(ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Generic | Ramdisk::None }) => {}
-            Some(ImageKind::Boot { ramdisk: Ramdisk::Recovery, .. }) => {
+            ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Generic | Ramdisk::None } => {}
+            ImageKind::Boot { ramdisk: Ramdisk::Recovery, .. } => {
                 return Err(Stop::Refused(Refusal::RecoveryImage { slot: slots[0], partition: PARTITION }))
             }
             _ => return Err(Stop::Refused(Refusal::NotBootImage { slot: slots[0], partition: PARTITION })),

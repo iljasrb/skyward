@@ -291,9 +291,8 @@ impl FontInfo {
         let version = needed(ttf_parser::name_id::VERSION)?;
         Ok(FontInfo {
             family: needed(ttf_parser::name_id::FAMILY)?,
-            // "Version 4.009" names the version twice in a row labelled version.
-            version: version.strip_prefix("Version ").unwrap_or(&version).to_string(),
-            copyright: name(ttf_parser::name_id::COPYRIGHT_NOTICE),
+            // "Version 4.009" names the version twice in a row labelled 版本.
+            version: version.trim_prefix("Version ").to_string(),            copyright: name(ttf_parser::name_id::COPYRIGHT_NOTICE),
         })
     }
 }

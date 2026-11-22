@@ -1,10 +1,10 @@
 use crate::app::{
-    Action, AdbWifi, BackupAt, BackupEnd, BackupJob, ClashChoice, Confirm, Damage, Data, Dock,
-    DownloadEnd, DownloadJob, EraseStop, Field, FileKind, FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit,
-    Install, JobEnd, Keys, Pick, Place, Rows, RomCheck, Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State,
-    Switch, SystemsWork, Target, Medium, UsbLink, Wipe, ADDABLE, ADB_WIFI_PORT, BACKUP_PARTS, DATA_ERASED, DATA_PARTITION,
-    FASTBOOT_CHOICES, SCREEN_OFF, SD_CARD_UNREADABLE, SD_CARD_WANTED, SD_CARD_WANTED_DETAIL, TARGETS, TIME_ZONES,
-    USB_DRIVE_UNREADABLE, USB_DRIVE_WANTED, WIPES, installs, starting,
+    Action, AdbWifi, BackupAt, BackupEnd, BackupJob, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, DownloadJob,
+    EraseStop, Field, FileKind, FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd,
+    Keys, Pick, Place, Region, Rows, RomCheck, Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State,
+    Switch, SystemsWork, Target, Medium, UsbLink, Wipe, ADDABLE, ADB_WIFI_PORT, BACKUP_PARTS, DATA_ERASED, DATA_PART,
+    DATA_PARTITION, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SD_CARD_UNREADABLE, SD_CARD_WANTED, SD_CARD_WANTED_DETAIL,
+    TARGETS, TIME_ZONES, UTC, USB_DRIVE_UNREADABLE, USB_DRIVE_WANTED, WIPES, installs, listed, starting,
 };
 use crate::canvas::Canvas;
 use crate::color::Rgba;
@@ -22,7 +22,7 @@ use crate::term::{self, Term};
 use crate::theme::Theme;
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{DeviceInfo, BUILD, VERSION};
-use skyward_install::{Outcome, Reflash, Refusal, Stage};
+use skyward_install::{Outcome, Place as FlashPlace, Reflash, Refusal, Stage};
 use skyward_net::download::Progress;
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Bands, Network, Power, Stage as Joining};
@@ -96,6 +96,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::PartWork => part_work(cx),
         Screen::Language => language(cx),
         Screen::TimeZone => time_zone(cx),
+        Screen::TimeZones(region) => time_zones(cx, region),
         Screen::Logs => logs(cx),
         Screen::Update => update(cx),
         Screen::SkywardUpdate => skyward_update(cx),
@@ -421,7 +422,7 @@ pub fn settings(cx: &Ctx) -> Frame {
     y = widgets::section(&mut c, t, f, vibration.bottom, S_GENERAL);
     let general = widgets::list(&mut c, t, f, y, &[
         Row::new(LANGUAGE).icon(BLUE, Icon::Globe).trail(Trail::Value(l.name())),
-        Row::new(TIME_ZONE).icon(ORANGE, Icon::Clock).trail(Trail::Value(TIME_ZONES[s.time_zone].0)),
+        Row::new(TIME_ZONE).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
     ]);
     out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
     y = widgets::section(&mut c, t, f, general.bottom, "USB");
@@ -597,7 +598,7 @@ const RESOLUTION: Text = S_RESOLUTION;
 const OS_VERSION: Text = S_OS_VERSION;
 const ANDROID_VERSION: Text = S_ANDROID_VERSION;
 const CURRENT_SLOT: Text = S_CURRENT_SLOT;
-const DATA_PART: Text = S_DATA_PARTITION;
+const DATA_PARTITION_NAME: Text = S_DATA_PARTITION;
 
 /// The phone's processor by its marketing name in `l`, from the phone's
 /// settings, or else by its cores.
@@ -696,7 +697,7 @@ pub fn specs(cx: &Ctx) -> Frame {
     if let Some(v) = &i.boot.verified {
         boot.push((S_VERIFIED_BOOT, fmt::verified(l, v)));
     }
-    boot.push((DATA_PART, fmt::data(l, &cx.state.data).to_string()));
+    boot.push((DATA_PARTITION_NAME, fmt::data(l, &cx.state.data).to_string()));
     y = widgets::info_card(&mut c, t, f, y + gap, &boot);
 
     if let Some(b) = &i.battery {
@@ -1160,11 +1161,13 @@ fn update_stage(_l: Lang, stage: Option<&Stage>) -> (String, Option<f32>) {
             let said = crate::t!(S_STEP_2_OF_3_VERIFYING, partition = partition, n = n, count = count);
             (said, Some(*index as f32 / *count as f32))
         }
-        Some(Stage::Finishing) => (S_STEP_3_OF_3_FINISHING.into(), None),
-        Some(Stage::Reflashing { done, total }) => (REFLASHING.into(), Some(*done as f32 / *total as f32)),
-        Some(Stage::Flashing { .. } | Stage::Script { .. } | Stage::Signature { .. } | Stage::Allocating { .. } | Stage::Root { .. } | Stage::Storing) | None => {
-            (S_GETTING_READY.into(), None)
-        }
+        Some(Stage::Finishing) => (T_INSTALLING_UPDATE_FINISHING.into(), None),
+        Some(Stage::Reflashing { done, total }) => (T_INSTALLING_REFLASHING.into(), Some(*done as f32 / *total as f32)),
+        Some(
+            Stage::Resizing | Stage::Flashing { .. } | Stage::Script { .. } | Stage::Signature { .. } | Stage::Allocating { .. } | Stage::Root { .. } | Stage::Storing,
+        )
+        | None => {
+            (T_INSTALLING_GETTING_READY.into(), None)        }
     }
 }
 
@@ -1357,36 +1360,38 @@ pub fn installing(cx: &Ctx) -> Frame {
         }
         Install::Choosing(choice) => {
             let (name, holds) = fmt::image_kind(l, choice.kind);
-            let size = fmt::bytes(choice.size);
-            let detail = crate::t!(S_TEXT_6, size = size, holds = holds);
-            let y = widgets::list(&mut c, t, f, top, &[standing(name, GREEN, Icon::Install, &detail)]).bottom;
+            let detail = crate::t!(T_INSTALLING_SIZE_AND_HOLDS, size = fmt::bytes(choice.size), holds = &holds);            let y = widgets::list(&mut c, t, f, top, &[standing(name, GREEN, Icon::Install, &detail)]).bottom;
             let y = widgets::section(&mut c, t, f, y, S_PARTITION);
             let rows: Vec<Row> = choice
                 .partitions
                 .iter()
                 .enumerate()
-                .map(|(k, p)| Row::new(p).subtitle(fmt::partition_role(l, p)).trail(Trail::Check(k == choice.partition)))
+                .map(|(k, p)| Row::new(&p.name).subtitle(fmt::partition_role(l, p)).trail(Trail::Check(k == choice.partition)))
                 .collect();
             let parts = widgets::list(&mut c, t, f, y, &rows);
             let choose: Vec<Action> = (0..choice.partitions.len()).map(Action::FlashPartition).collect();
             out.extend(hits(&parts.rows, &choose));
-            // A phone without slots has one of each partition, so there is
-            // one place an image can go and nothing to choose between.
-            let below = match i.slot.is_some() {
-                true => {
-                    let y = widgets::section(&mut c, t, f, parts.bottom, S_SLOT_2);
-                    let titles = Pick::ALL.map(|p| pick_title(l, p, i.slot));
+            // A partition the phone has in each slot goes to the slots
+            // picked, and a logical one to the slot the phone runs from,
+            // which is shown with nothing to pick; super is in no slot.
+            let bottom = match choice.partitions[choice.partition].place {
+                FlashPlace::Slotted => {
+                    let y = widgets::section(&mut c, t, f, parts.bottom, T_SLOT_TITLE);                    let titles = Pick::ALL.map(|p| pick_title(l, p, i.slot));
                     let rows: Vec<Row> =
                         Pick::ALL.iter().zip(&titles).map(|(p, title)| Row::new(title).trail(Trail::Check(*p == choice.pick))).collect();
                     let picks = widgets::list(&mut c, t, f, y, &rows);
                     out.extend(hits(&picks.rows, &Pick::ALL.map(Action::FlashSlots)));
                     picks.bottom
                 }
-                false => parts.bottom,
+                FlashPlace::Logical => {
+                    let y = widgets::section(&mut c, t, f, parts.bottom, T_SLOT_TITLE);
+                    let title = pick_title(l, Pick::Current, i.slot);
+                    widgets::list(&mut c, t, f, y, &[Row::new(&title).trail(Trail::Check(true))]).bottom
+                }
+                FlashPlace::Single => parts.bottom,
             };
             let (label, danger) = confirm_label(Confirm::Flash, cx.state);
-            let track = widgets::confirm(&mut c, t, f, below + t.m.dp(28.0), label, danger, s.confirm);
-            out.push(Hit { rect: track, action: Action::Confirm(Confirm::Flash) });
+            let track = widgets::confirm(&mut c, t, f, bottom + t.m.dp(28.0), label, danger, s.confirm);            out.push(Hit { rect: track, action: Action::Confirm(Confirm::Flash) });
             let note = match s.source {
                 Source::Computer => S_FLASHING_WRITES_OVER_WHAT_THE_PARTITION_HOLDS_GOING_BACK_CANCELS_IT_AND_ENDS_ADB_SIDELOAD_ON_THE_COMPUTER,
                 Source::Rescue => S_FLASHING_WRITES_OVER_WHAT_THE_PARTITION_HOLDS_GOING_BACK_CANCELS_IT_AND_LEAVES_RESCUE_MODE,
@@ -1395,7 +1400,7 @@ pub fn installing(cx: &Ctx) -> Frame {
             widgets::footnote(&mut c, t, f, track.y + track.h, note)
         }
         Install::Confirming { version, wipe, downgrade } => {
-            let warning = (!downgrade.is_none()).then(|| fmt::downgrade(l, downgrade, s.time_zone));
+            let warning = (!downgrade.is_none()).then(|| fmt::downgrade(l, downgrade, s.zone()));
             let (title, color, icon, detail, which) = if *wipe {
                 let reset = factory_reset(s);
                 let mut detail = match version {
@@ -1550,7 +1555,7 @@ pub fn installing(cx: &Ctx) -> Frame {
             }
             widgets::footnote(&mut c, t, f, y, MORE_COMMANDS)
         }
-        Install::Finished { outcome, damage } => finished(&mut c, cx, top, outcome, *damage, &mut out, &mut rows),
+        Install::Finished { outcome, damage } => finished(&mut c, cx, top, outcome, damage.as_ref(), &mut out, &mut rows),
     };
     // What the system asked for says why, where it said.
     let bottom = match (s.source, &s.asked.reason) {
@@ -1612,7 +1617,7 @@ fn finished(
     cx: &Ctx,
     top: f32,
     outcome: &Outcome,
-    damage: Option<Damage>,
+    damage: Option<&Damage>,
     out: &mut Vec<Hit>,
     rows: &mut Option<Rows>,
 ) -> f32 {
@@ -1641,8 +1646,7 @@ fn finished(
         Outcome::Flashed { partition, slots } => {
             let slots = fmt::slots(l, slots);
             let detail = crate::t!(S_FLASHED_TO_IN, partition = partition, slots = slots);
-            let y = widgets::list(c, t, f, top, &[standing(S_FLASHED, GREEN, Icon::Install, &detail)]).bottom;
-            let mut rows = vec![restart];
+            let y = widgets::list(c, t, f, top, &[standing(S_FLASHED, GREEN, Icon::Install, &detail)]).bottom;            let mut rows = vec![restart];
             let mut acts = vec![Action::RebootTo(Target::System)];
             if *partition == "recovery" {
                 rows.push(Row::new(S_REBOOT_TO_RECOVERY).icon(ORANGE, Icon::Power));
@@ -1677,9 +1681,8 @@ fn finished(
             next.bottom
         }
         Outcome::Refused(r) => {
-            let reason = fmt::refusal(l, r, &cx.info.codename, source, cx.state.time_zone);
-            let y = widgets::list(c, t, f, top, &[standing(S_CANT_INSTALL, ORANGE, Icon::Install, &reason)]).bottom;
-            // What the system asked for and did not go in leaves the phone
+            let reason = fmt::refusal(l, r, &cx.info.codename, source, cx.state.zone());
+            let y = widgets::list(c, t, f, top, &[standing(S_CANT_INSTALL, ORANGE, Icon::Install, &reason)]).bottom;            // What the system asked for and did not go in leaves the phone
             // where it was, from which it may go back to the system.
             let (rows, acts) = match source {
                 Source::Asked { .. } => (vec![again, restart], vec![another, Action::RebootTo(Target::System)]),
@@ -1737,7 +1740,7 @@ fn afterwards_of(c: &mut Canvas, cx: &Ctx, y: f32, installed: bool) -> f32 {
 /// What the wipe page lists of [`WIPES`] beyond everything, under the
 /// partition each is in.
 const WIPE_GROUPS: [(Text, &[Wipe]); 2] = [
-    (DATA_PART, &[Wipe::AppData, Wipe::Media, Wipe::AppCaches, Wipe::SystemCaches, Wipe::Art, Wipe::Logs, Wipe::Updates]),
+    (DATA_PARTITION_NAME, &[Wipe::AppData, Wipe::Media, Wipe::AppCaches, Wipe::SystemCaches, Wipe::Art, Wipe::Logs, Wipe::Updates]),
     (S_CACHE_PARTITION, &[Wipe::Cache]),
 ];
 
@@ -1899,24 +1902,22 @@ pub fn backup(cx: &Ctx) -> Frame {
     let sound = S_MAKE_THE_BACKUP_WITH_NO_SCREEN_LOCK_SET_SO_THAT_RESTORING_IT_CANNOT_LEAVE_THE_PHONE_LOCKED_OUT;
     let y = widgets::warning(&mut c, t, f, top, sound) + t.m.dp(12.0);
     let y = widgets::section_first(&mut c, t, f, y, S_CONTENTS);
-    let system = fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(S_THE_CURRENT_SLOTS_PARTITIONS_IN_SUPER);
-    let data = match s.data == Data::Open {
-        true => S_APPS_ACCOUNTS_AND_SETTINGS_WITHOUT_INTERNAL_STORAGE_THE_SCREEN_LOCK_OR_FINGERPRINTS,
-        false => S_APPS_ACCOUNTS_AND_SETTINGS_WITHOUT_INTERNAL_STORAGE_THE_SCREEN_LOCK_OR_FINGERPRINTS_DECRYPT_FIRST,
+    let system = fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(T_BACKUP_SYSTEM_HOLDS);
+    let (data, media) = match s.data == Data::Open {
+        true => (T_BACKUP_DATA_HOLDS, T_BACKUP_MEDIA_HOLDS),
+        false => (T_BACKUP_DATA_HOLDS_LOCKED, T_BACKUP_MEDIA_HOLDS_LOCKED),
     };
-    let boot = S_BOOT_INIT_BOOT_VENDOR_BOOT_DTBO_VBMETA_AND_RECOVERY;
-    let modem = S_IMEI_MODEM_SETTINGS_AND_SENSOR_CALIBRATION;
-    let subs = [boot, system, data, modem];
-    let rows: Vec<Row> = BACKUP_PARTS
+    let boot = T_BACKUP_BOOT_HOLDS;
+    let modem = T_BACKUP_MODEM_HOLDS;
+    let subs = [boot, system, data, media, modem];    let rows: Vec<Row> = BACKUP_PARTS
         .iter()
         .zip(subs)
         .enumerate()
         .map(|(k, (name, sub))| Row::new(name).subtitle(sub).trail(Trail::Check(s.backup[k])))
         .collect();
     let parts = widgets::list(&mut c, t, f, y, &rows);
-    out.extend(hits(&parts.rows, &[0, 1, 2, 3].map(Action::BackupPart)));
-    let y = widgets::section(&mut c, t, f, parts.bottom, S_SAVE_TO);
-    let storage = match (s.data.storage_open(), i.storage.free.map(fmt::gb)) {
+    out.extend(hits(&parts.rows, &[0, 1, 2, 3, 4].map(Action::BackupPart)));
+    let y = widgets::section(&mut c, t, f, parts.bottom, T_BACKUP_SAVE_TO);    let storage = match (s.data.storage_open(), i.storage.free.map(fmt::gb)) {
         (true, Some(free)) => crate::t!(S_FREE, free = free),
         (true, None) => S_FREE_SPACE_UNKNOWN.to_string(),
         (false, _) if s.data == Data::Erased => DATA_ERASED.to_string(),
@@ -1971,9 +1972,8 @@ pub fn restore(cx: &Ctx) -> Frame {
             .backups
             .iter()
             .map(|b| match &b.held {
-                Ok(h) => (fmt::datetime(l, h.made, s.time_zone), format!("{} · {} · {}", fmt::parts(l, &h.parts), fmt::bytes(h.size), place_name(l, b.place))),
-                Err(_) => (b.name.clone(), format!("{} · {}", UNREADABLE, place_name(l, b.place))),
-            })
+                Ok(h) => (fmt::datetime(l, h.made, s.zone()), format!("{} · {} · {}", fmt::parts(l, &h.parts), fmt::bytes(h.size), place_name(l, b.place))),
+                Err(_) => (b.name.clone(), format!("{} · {}", T_COMMON_UNREADABLE, place_name(l, b.place))),            })
             .collect();
         let rows: Vec<Row> = texts.iter().map(|(title, sub)| Row::new(title).subtitle(sub)).collect();
         let list = widgets::list(&mut c, t, f, y, &rows);
@@ -2004,9 +2004,8 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
         }
         Ok(held) => {
             let mut facts = vec![
-                (S_MADE, fmt::datetime(l, held.made, s.time_zone)),
-                (S_SIZE, fmt::bytes(held.size)),
-                (location, place_name(l, entry.place).to_string()),
+                (T_RESTORE_MADE, fmt::datetime(l, held.made, s.zone())),
+                (T_COMMON_SIZE, fmt::bytes(held.size)),                (location, place_name(l, entry.place).to_string()),
             ];
             if let Some(system) = &held.system {
                 facts.push((S_SYSTEM_VERSION, system.clone()));
@@ -2025,11 +2024,11 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
                 let rows: Vec<Row> = kept.iter().map(|&k| Row::new(BACKUP_PARTS[k]).trail(Trail::Check(chosen[k]))).collect();
                 let list = widgets::list(&mut c, t, f, y, &rows);
                 out.extend(list.rows.iter().zip(&kept).map(|(&rect, &k)| Hit { rect, action: Action::RestorePart(k) }));
-                let note = S_RESTORING_WRITES_THE_BACKUP_OVER_WHAT_THE_PARTS_CHOSEN_HOLD_NOW;
-                let mut y = widgets::footnote(&mut c, t, f, list.bottom, note);
-                if chosen[2] {
-                    let note = S_THE_DATA_PARTITION_GETS_ITS_APPS_ACCOUNTS_AND_SETTINGS_BACK_AND_INTERNAL_STORAGE_THE_SCREEN_LOCK_AND_FINGERPRINTS_STAY_AS_THEY_ARE_AFTER_A_FACTORY_RESET_AN_EARLIER_BACKUP_OF_THE_DATA_PARTITION_CANT_BE_RESTORED;
-                    y = widgets::footnote(&mut c, t, f, y, note);
+                let mut y = widgets::footnote(&mut c, t, f, list.bottom, T_RESTORE_OVERWRITES);
+                if chosen[DATA_PART] {
+                    y = widgets::footnote(&mut c, t, f, y, T_RESTORE_DATA_NOTE);                }
+                if chosen[MEDIA_PART] {
+                    y = widgets::footnote(&mut c, t, f, y, T_RESTORE_MEDIA_NOTE);
                 }
                 // The boot partitions' vbmeta checks the system's: one of
                 // another version without the other may not start.
@@ -2097,7 +2096,8 @@ const WAITING_TURN: Text = S_WAITING;
 const DONE: Text = S_DONE_2;
 
 /// Where part `k` of a backup or restore stands, as its row says it.
-fn part_state(_l: Lang, job: &BackupJob, k: usize) -> String {
+fn part_state(l: Lang, job: &BackupJob, k: usize) -> String {
+    Lang::speak(l);
     use std::cmp::Ordering;
     let (did, doing) = job_words(job.restore);
     let ended = job.outcome.is_some();
@@ -2456,7 +2456,7 @@ pub fn filesystem(cx: &Ctx) -> Frame {
 /// The title of the page of a partition the filesystem page lists.
 fn partition_title(_l: Lang, name: &str) -> &'static str {
     match name {
-        DATA_PARTITION => DATA_PART,
+        DATA_PARTITION => DATA_PARTITION_NAME,
         "metadata" => S_METADATA_PARTITION,
         "cache" => S_CACHE_PARTITION,
         _ => S_PARTITION,
@@ -3190,7 +3190,7 @@ pub fn row(screen: Screen, cx: &Ctx, i: usize, c: &mut Canvas) {
         Screen::Files | Screen::Choose(_) => {
             let folder = cx.state.folder(screen);
             let entries = folder.entries.as_ref().expect("a folder listed draws its rows");
-            files::row(c, cx.t, cx.f, cx.state.lang, &entries[i], folder.listed, cx.state.time_zone);
+            files::row(c, cx.t, cx.f, cx.state.lang, &entries[i], folder.listed, cx.state.zone());
         }
         Screen::Installing => widgets::output_row(c, cx.t, cx.f, &cx.state.script_output, i),
         Screen::PartWork => {
@@ -3229,10 +3229,8 @@ pub fn file_info(cx: &Ctx) -> Frame {
             facts.push((S_SIZE, crate::t!(S_BYTES, size = size, bytes = bytes)))
         }
     }
-    facts.push((S_MODIFIED, fmt::datetime(l, e.modified, s.time_zone)));
-    let (mode, uid, gid) = (fmt::mode(e.mode), e.uid, e.gid);
-    facts.push((PERMISSIONS, crate::t!(S_OWNER_GROUP, mode = mode, uid = uid, gid = gid)));
-    let y = widgets::info_card(&mut c, t, f, top, &facts);
+    facts.push((T_FILES_MODIFIED, fmt::datetime(l, e.modified, s.zone())));
+    facts.push((T_FILES_PERMISSIONS, crate::t!(T_FILES_OWNED_BY, mode = fmt::mode(e.mode), uid = e.uid, gid = e.gid)));    let y = widgets::info_card(&mut c, t, f, top, &facts);
     let mut rows = Vec::new();
     let mut acts = Vec::new();
     // Images are flashed; packages and zips that install themselves are
@@ -3484,21 +3482,60 @@ pub fn language(cx: &Ctx) -> Frame {
 }
 
 /// The time zone the status bar's clock and the times on the pages keep.
+/// On a phone whose installed system's zone is known, a switch follows it
+/// and tells which it is; a phone with no system, or one that has set no
+/// zone, shows none. Under it a zone is chosen from a part of the world,
+/// whose row names the zone kept while that is one of its own.
 pub fn time_zone(cx: &Ctx) -> Frame {
     let (t, f, s, _l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = long_page(cx);
+    let mut out = Vec::new();
     let top = t.m.content_top;
-    let rows: Vec<Row> = TIME_ZONES
-        .iter()
-        .enumerate()
-        .map(|(k, &(name, cities, _))| Row::new(name).subtitle(cities).trail(Trail::Check(k == s.time_zone)))
-        .collect();
-    let list = widgets::list(&mut c, t, f, top, &rows);
-    let picks: Vec<Action> = (0..TIME_ZONES.len()).map(Action::TimeZone).collect();
-    let out = hits(&list.rows, &picks);
-    let note = S_THE_STATUS_BAR_AND_THE_PAGES_TELL_TIMES_IN_THE_ZONE_CHOSEN;
-    let bottom = widgets::footnote(&mut c, t, f, list.bottom, note);
+    let y = match &s.system_zone {
+        Some(zone) => {
+            let name = listed(&zone.name).map_or(zone.name.as_str(), |at| TIME_ZONES[at].name);
+            let system = format!("{} · {name}", fmt::utc_offset(s.now, &zone.rules));
+            let follow = Row::new(T_TIME_ZONE_FOLLOW_SYSTEM).subtitle(&system).trail(Trail::Switch(s.follow_system_zone));
+            let follow = widgets::list(&mut c, t, f, top, &[follow]);
+            out.extend(hits(&follow.rows, &[Action::Toggle(Switch::SystemTimeZone)]));
+            widgets::section(&mut c, t, f, follow.bottom, T_TIME_ZONE_CHOOSE)
+        }
+        None => top,
+    };
+    let kept = s.zone_listed();
+    let rows = Region::ALL.map(|region| {
+        let row = Row::new(region.name());
+        match kept.filter(|&at| TIME_ZONES[at].region == Some(region)) {
+            Some(at) => row.trail(Trail::Value(TIME_ZONES[at].name)),
+            None => row,
+        }
+    });
+    let regions = widgets::list(&mut c, t, f, y, &rows);
+    out.extend(hits(&regions.rows, &Region::ALL.map(|region| Action::Open(Screen::TimeZones(region)))));
+    let utc = listed(UTC).expect("UTC is a zone listed");
+    let offset = fmt::utc_offset(s.now, fmt::rules(utc));
+    let universal = Row::new(TIME_ZONES[utc].name).subtitle(&offset).trail(Trail::Check(kept == Some(utc)));
+    let universal = widgets::list(&mut c, t, f, regions.bottom + t.m.card_gap, &[universal]);
+    out.extend(hits(&universal.rows, &[Action::TimeZone(utc)]));
+    let bottom = widgets::footnote(&mut c, t, f, universal.bottom, T_TIME_ZONE_NOTE);
     Frame::new(t, fit(c, t, bottom), out, TIME_ZONE, top)
+}
+
+/// The time zones of one part of the world, from the one furthest behind
+/// UTC now to the one furthest ahead, each with how far that is and the
+/// cities it is known by.
+pub fn time_zones(cx: &Ctx, region: Region) -> Frame {
+    let (t, f, s, _l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let mut zones: Vec<usize> = (0..TIME_ZONES.len()).filter(|&at| TIME_ZONES[at].region == Some(region)).collect();
+    zones.sort_by_key(|&at| fmt::utc_offset_seconds(s.now, fmt::rules(at)));
+    let lines: Vec<String> = zones.iter().map(|&at| format!("{} · {}", fmt::utc_offset(s.now, fmt::rules(at)), TIME_ZONES[at].cities)).collect();
+    let kept = s.zone_listed();
+    let rows: Vec<Row> = zones.iter().zip(&lines).map(|(&at, line)| Row::new(TIME_ZONES[at].name).subtitle(line).trail(Trail::Check(kept == Some(at)))).collect();
+    let list = widgets::list(&mut c, t, f, top, &rows);
+    let picks: Vec<Action> = zones.iter().map(|&at| Action::TimeZone(at)).collect();
+    Frame::new(t, fit(c, t, list.bottom), hits(&list.rows, &picks), region.name(), top)
 }
 
 /// Saving the logs, as a bug report asks for them.
@@ -5203,8 +5240,31 @@ mod tests {
         assert_eq!(job_progress(&job(true, true), &at(0, 100, 200, false)), (0.55, 100));
     }
 
-
-
+    #[test]
+    fn each_part_says_where_it_stands() {
+        use crate::app::BackupRefusal;
+        let states = |j: &BackupJob| (0..2).map(|k| part_state(Lang::Hans, j, k)).collect::<Vec<_>>();
+        let mut b = job(false, true);
+        assert_eq!(states(&b), ["等待中", "等待中"]);
+        b.at = Some(at(1, 400, 800, false));
+        assert_eq!(states(&b), ["已备份", "正在备份 50%"]);
+        b.at = Some(at(0, 50, 200, true));
+        assert_eq!(states(&b), ["正在校验 25%", "已备份"]);
+        b.outcome = Some(BackupEnd::Failed("the backup does not hold what was stored".into()));
+        assert_eq!(states(&b), ["未完成", "未校验"]);
+        b.outcome = Some(BackupEnd::Saved("20261021-141639".into()));
+        assert_eq!(states(&b), ["已校验", "已校验"]);
+        let mut r = job(true, true);
+        r.at = Some(at(1, 0, 800, true));
+        assert_eq!(states(&r), ["已校验", "正在校验 0%"]);
+        r.at = Some(at(0, 200, 400, false));
+        assert_eq!(states(&r), ["正在恢复 50%", "已校验"]);
+        r.outcome = Some(BackupEnd::Failed("write /dev/block/by-name/boot_b".into()));
+        assert_eq!(states(&r), ["未完成", "未恢复"]);
+        r.at = None;
+        r.outcome = Some(BackupEnd::Refused(BackupRefusal::OlderAndroid { was: "17".into(), now: "16".into() }));
+        assert_eq!(states(&r), ["未开始", "未开始"]);
+    }
     #[test]
     fn a_phrase_that_opens_a_line_starts_with_a_capital_in_english() {
         assert_eq!(capitalized(Lang::En, "empties the data partition"), "Empties the data partition");

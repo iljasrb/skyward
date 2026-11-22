@@ -35,16 +35,21 @@ branch: it carries the code, not one phone's files. Device branches add a
   storage, a USB drive or adb sideload
 - Take boot, init_boot, vendor_boot, recovery, dtbo and vbmeta images out of a
   system package
+- A partition image goes where what it holds says: a whole super, a logical
+  partition in super, a sparse image expanded as it is written, or the
+  partition its file is named after
 - `7za` and `zstd` for install scripts, which ROMs with a super image compressed by zstd use to flash it, and an `unzip` whose `-p` streams the image as it reads it
 - Install a second system beside the installed one, and switch between them
 - Online system updates
 - Skyward's own updates, from its newest release on GitHub
-- Backup and restore, to internal storage, a USB drive or the card in the
-  microSD tray, held read and written at `/mnt/sdcard`
+- Backup and restore, with internal storage and each user's own files, to
+  internal storage, a USB drive or the card in the microSD tray, held read and
+  written at `/mnt/sdcard`
 - Wipe data and factory reset
 - Mount partitions, repair and format filesystems
 - File manager and terminal
 - WLAN
+- 62 time zones by part of the world, or the one the installed system uses
 - MTP file transfer, adb and fastbootd
 - Reboot to system, recovery, fastboot, bootloader or EDL, and switch slots
 - Light and dark themes
@@ -94,7 +99,7 @@ adb, its data partition open, `cargo ndk` pushes each test program to the phone 
 runs it there, one test at a time:
 
 ```sh
-cargo ndk -t arm64-v8a --platform 30 test -p skyward -p skyward-block -p skyward-files -p skyward-mtp on_the_phone -- --test-threads=1
+cargo ndk -t arm64-v8a --platform 30 test -p skyward -p skyward-block -p skyward-files -p skyward-install -p skyward-mtp -p skyward-vab on_the_phone -- --test-threads=1
 ```
 
 ## Languages
