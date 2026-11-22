@@ -4,7 +4,7 @@
 //! them, so no phone is told of them by hand, and a system that names them
 //! otherwise after an update is followed as it is.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use skyward_config::Service;
 use skyward_programs::naming::{self, Does};
 use skyward_programs::phone::{self, Partition, Phone, PARTITIONS};
@@ -105,7 +105,7 @@ pub fn without_config(steps: Vec<Step>, config: &[Service]) -> Vec<Step> {
         .into_iter()
         .filter(|step| match step {
             Step::Start(started) => !config.iter().any(|s| same(&s.path, &started.service.path)),
-            Step::ServeElements => true,
+            Step::ServeElements | Step::Drive(_) => true,
         })
         .collect()
 }

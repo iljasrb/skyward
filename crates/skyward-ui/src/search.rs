@@ -68,20 +68,6 @@ pub const ENTRIES: &[Entry] = &[
         Screen::Update,
         &["gengxin", "gx", "update", "xiazai", "xz", "download"],
     ),
-    #[cfg(feature = "roots")]
-    entry(
-        "KernelPatch (FolkPatch)",
-        HOME,
-        Screen::Apatch,
-        &["root", "folkpatch", "apatch", "kpatch", "kernelpatch", "tiquan", "superkey"],
-    ),
-    #[cfg(feature = "roots")]
-    entry(
-        S_KERNELSU_FAMILY,
-        HOME,
-        Screen::Ksu,
-        &["root", "kernelsu", "ksu", "sukisu", "bakasu", "resukisu", "kernelsunext", "manager", "tiquan"],
-    ),
     entry(SETTINGS, HOME, Screen::Settings, &["shezhi", "sz", "settings"]),
     entry(S_DARK_MODE, SETTINGS, Screen::Settings, &["shensemoshi", "ssms", "dark", "theme"]),
     entry(S_SCREEN_BRIGHTNESS, SETTINGS, Screen::Settings, &["pingmuliangdu", "pmld", "liangdu", "ld", "brightness"]),

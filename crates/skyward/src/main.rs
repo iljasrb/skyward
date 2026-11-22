@@ -38,12 +38,6 @@ mod readings;
 mod recovery;
 #[cfg(target_os = "android")]
 mod relabel;
-#[cfg(all(feature = "roots", target_os = "android"))]
-mod apatch;
-#[cfg(all(feature = "roots", target_os = "android"))]
-mod kernel;
-#[cfg(all(feature = "roots", target_os = "android"))]
-mod ksu;
 #[cfg(target_os = "android")]
 mod secure;
 #[cfg(target_os = "android")]
@@ -377,8 +371,8 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "android")]
         Cmd::Keymint { key, alias } => {
-            let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
-            let service = skyward_crypto::keymint::KeyMint::open(&binder, Some(&hardware))?;
+            let binder = skyward_binder::driver::Binder::open()?;
+            let service = skyward_crypto::keymint::KeyMint::open(&binder)?;
             let hw = service.hardware()?;
             println!("keymint {} version {} at security level {} by {}", hw.name, hw.version, hw.security_level, hw.author);
             if let Some(alias) = alias {
@@ -437,11 +431,11 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::Data { credential, close: false } => {
             use skyward_crypto::data;
-            let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
+            let binder = skyward_binder::driver::Binder::open()?;
             // A partition the phone's table has encrypted in no way opens
             // with no key service.
             let service = match data::keyed()? {
-                true => Some(skyward_crypto::keymint::KeyMint::open(&binder, Some(&hardware))?),
+                true => Some(skyward_crypto::keymint::KeyMint::open(&binder)?),
                 false => None,
             };
             let opening = data::open_without_credential(service.as_ref())?;

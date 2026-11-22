@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -462,8 +462,7 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
     }
     if media {
         let (bytes, entries) = archive::measure(Path::new(SHARED_STORAGE), &storage_skipped, cancel).context("measure internal storage's files")?;
-        plan.push((Part::Media, "media".into(), Source::Media, bytes));
-        needed += entries * ENTRY_BYTES;
+        plan.push((Part::Media, "media".into(), Source::Media, bytes + entries * ENTRY_BYTES));
     }
     if efs {
         // The baseband's partitions are the phone's own, not the build's: one
@@ -630,7 +629,7 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
     for item in items {
         let device = match item.part {
             Part::Boot | Part::Efs => Some(target(item, slot)),
-            Part::System | Part::Data => None,
+            Part::System | Part::Data | Part::Media => None,
         };
         match device {
             Some(device) if read_only(&device).unwrap_or(false) => kept.push(item.name.clone()),
@@ -764,11 +763,13 @@ fn safe_file_name(name: &str) -> bool {
 }
 
 /// Whether a backup's part names a partition this phone has.
-fn valid_item(item: &Item, efs: &[String]) -> bool {    match item.part {
+fn valid_item(item: &Item, efs: &[String]) -> bool {
+    match item.part {
         Part::Boot => BOOT.contains(&item.name.as_str()),
         Part::Efs => efs.iter().any(|name| name == &item.name),
         Part::System => safe_file_name(&item.name),
         Part::Data => item.name == "data",
+        Part::Media => item.name == "media",
     }
 }
 

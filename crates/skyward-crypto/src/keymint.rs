@@ -1,14 +1,14 @@
 //! The phone's key service: the only thing that can use a key the phone's
 //! secure world wrapped.
 //!
-//! A phone has one of two kinds. The newer kind, KeyMint, registers with the
-//! service directory and speaks the newer layout; the older kind, Keymaster
-//! 4.0, is a hardware service and speaks the older one. Both say which key
-//! they hold, open a decryption with a key the phone keeps wrapped, feed it,
-//! and close it, which is what opening the data partition needs; the rest of
-//! what this program asks of them is in the two files beside this one.
+//! The kind KeyMint registers with the service directory and speaks the
+//! newer layout. It says which key it holds, opens a decryption with a key
+//! the phone keeps wrapped, feeds it, and closes it, which is what opening
+//! the data partition needs; the rest of what this program asks of it is in
+//! the file beside this one.
 
 use crate::token::Token;
+use std::time::Duration;
 use anyhow::Result;
 #[cfg(target_os = "android")]
 use anyhow::bail;
@@ -16,25 +16,12 @@ use skyward_binder::driver::Handle;
 #[cfg(target_os = "android")]
 use skyward_binder::driver::Binder;
 #[cfg(target_os = "android")]
-use skyward_binder::{hidl, service};
-use std::time::Duration;
+use skyward_binder::service;
 
-mod master;
 mod mint;
 
 /// The newer kind, as it registers with the service directory.
 const SERVICE: &str = "android.hardware.security.keymint.IKeyMintDevice/default";
-
-/// The older kind, a hardware service.
-const MASTER_SERVICE: &str = "android.hardware.keymaster@4.0::IKeymasterDevice";
-
-/// The instance either kind answers as.
-const INSTANCE: &str = "default";
-
-/// How long a call to the secure world is given. It can be slow to wake, but
-/// a service that has not answered by then is one to say so about rather
-/// than wait on.
-const TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long either kind is waited for at start-up, which is as long as the
 /// secure world takes to load what it keeps.
@@ -68,10 +55,9 @@ pub struct Decryption<'a> {
     pub note: Option<&'a Token>,
 }
 
-/// Which kind of key service the phone has.
+/// The phone's key service.
 enum Device<'a> {
     Mint(Handle<'a>),
-    Master(Handle<'a>),
 }
 
 /// The phone's key service, as this program talks to it.
@@ -87,7 +73,7 @@ impl<'a> KeyMint<'a> {
     /// it rather than giving up at once, and the page that asked says it is
     /// waiting while it does.
     #[cfg(target_os = "android")]
-    pub fn open(binder: &'a Binder, hardware: Option<&'a Binder>) -> Result<KeyMint<'a>> {
+    pub fn open(binder: &'a Binder) -> Result<KeyMint<'a>> {
         let until = std::time::Instant::now() + ARRIVAL;
         let mut why = None;
         loop {
@@ -96,16 +82,9 @@ impl<'a> KeyMint<'a> {
                 Ok(None) => {}
                 Err(e) => why = Some(format!("{e:#}")),
             }
-            if let Some(hardware) = hardware {
-                match hidl::find(hardware, MASTER_SERVICE, INSTANCE) {
-                    Ok(Some(device)) => return Ok(KeyMint { device: Device::Master(device) }),
-                    Ok(None) => {}
-                    Err(e) => why = Some(format!("{e:#}")),
-                }
-            }
             if std::time::Instant::now() >= until {
                 let why = why.map(|w| format!(": {w}")).unwrap_or_default();
-                bail!("{SERVICE} and {MASTER_SERVICE} are not running after {} seconds{why}", ARRIVAL.as_secs());
+                bail!("{SERVICE} is not running after {} seconds{why}", ARRIVAL.as_secs());
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -115,7 +94,6 @@ impl<'a> KeyMint<'a> {
     pub fn hardware(&self) -> Result<Hardware> {
         match &self.device {
             Device::Mint(device) => mint::hardware(device),
-            Device::Master(device) => master::hardware(device),
         }
     }
 
@@ -126,7 +104,6 @@ impl<'a> KeyMint<'a> {
     pub fn ephemeral_storage_key(&self, key: &[u8]) -> Result<Vec<u8>> {
         match &self.device {
             Device::Mint(device) => mint::ephemeral_storage_key(device, key),
-            Device::Master(device) => master::ephemeral_storage_key(device),
         }
     }
 
@@ -135,7 +112,6 @@ impl<'a> KeyMint<'a> {
     pub fn authorizations(&self, key: &[u8], app_id: &[u8]) -> Result<Vec<(i32, i64)>> {
         match &self.device {
             Device::Mint(device) => mint::authorizations(device, key, app_id),
-            Device::Master(device) => master::authorizations(device, key, app_id),
         }
     }
 
@@ -146,7 +122,6 @@ impl<'a> KeyMint<'a> {
     pub fn gcm_decrypt(&self, want: &Decryption) -> Result<Vec<u8>> {
         match &self.device {
             Device::Mint(device) => mint::gcm_decrypt(device, want),
-            Device::Master(device) => master::gcm_decrypt(device, want),
         }
     }
 
@@ -158,7 +133,6 @@ impl<'a> KeyMint<'a> {
     pub fn usable(&self, key: &[u8], app_id: &[u8]) -> Result<()> {
         match &self.device {
             Device::Mint(device) => mint::usable(device, key, app_id),
-            Device::Master(device) => master::usable(device, key, app_id),
         }
     }
 }

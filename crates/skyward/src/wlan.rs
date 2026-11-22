@@ -870,10 +870,10 @@ fn ask_driver_to_load() {
     });
 }
 
-/// Put a file the driver asks for where the firmware loader looks.
 /// Put a file the driver asks for where the firmware loader looks. One the
 /// phone may be without is passed over where the phone has none, and the
-/// loader then tells the driver so, as it does in the phone's own system.fn place(file: &Firmware) -> Result<()> {
+/// loader then tells the driver so, as it does in the phone's own system.
+fn place(file: &Firmware) -> Result<()> {
     let to = Path::new(FIRMWARE).join(&file.name);
     let dir = to.parent().expect("a firmware file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;

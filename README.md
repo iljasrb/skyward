@@ -11,7 +11,6 @@ branch: it carries the code, not one phone's files. Device branches add a
 ## Fork changes
 
 - Payload/OTA tooling
-- Root boot image patching, behind the `roots` feature and off for now
 - Recovery updates from the fork's own releases
 - Installer compatibility/hardening, with `7za`, `zstd` and `unzip` built in
 - Settings persist

@@ -2490,7 +2490,6 @@ dependencies = [
  "skyward-net",
  "skyward-omapi",
  "skyward-programs",
- "skyward-root",
  "skyward-sys",
  "skyward-systems",
  "skyward-ui",
@@ -2742,23 +2741,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "skyward-root"
-version = "0.5.1"
-dependencies = [
- "abootimg-oxide",
- "anyhow",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "skyward-info",
- "skyward-install",
- "skyward-vab",
- "tempfile",
- "zip 8.6.0",
-]
-
-[[package]]
 name = "skyward-sys"
 version = "0.5.1"
 dependencies = [
@@ -2823,7 +2805,6 @@ dependencies = [
  "skyward-info",
  "skyward-install",
  "skyward-net",
- "skyward-root",
  "skyward-systems",
  "skyward-vab",
  "svgtypes",
