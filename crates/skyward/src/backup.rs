@@ -875,8 +875,6 @@ fn empty_apps_folders(storage: &Path) -> Result<()> {
 }
 
 /// The partition a part of a backup goes back to.
-
-/// The partition a part of a backup goes back to.
 fn target(item: &Item, slot: Option<Slot>) -> PathBuf {
     match item.part {
         // Written back where this phone keeps it now, which is not always

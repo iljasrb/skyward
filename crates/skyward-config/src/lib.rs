@@ -65,6 +65,11 @@ pub struct DeviceConfig {
     /// libraries it needs.
     #[serde(default)]
     pub logd: Option<Logd>,
+    /// Libraries of the phone's own partitions that the recovery's own
+    /// library folder lacks, put there before the programs that use the
+    /// phone's keys start.
+    #[serde(default)]
+    pub libraries: Option<Libraries>,
     /// Files the phone's own init hands to an account as it boots, before
     /// the programs that open them start; a recovery runs none of init's
     /// boot actions.
@@ -196,16 +201,23 @@ pub struct Sdcard {
     pub detect_pin: Option<u32>,
 }
 
-/// Where this phone's recovery images are published, which the update page
-/// asks for a newer one than the build it runs.
+/// The update source named by the device file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Update {
+#[serde(untagged)]
+pub enum Update {
+    Recovery(RecoveryUpdate),
+    /// The installed system's update server, as upstream device files name it.
+    System { server: String },
+}
+
+/// Where this phone's recovery images are published.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RecoveryUpdate {
     /// The fork whose releases carry this phone's recovery images, as
-    /// GitHub names a repository: `iljasrb/skyward`.
+    /// GitHub names a repository.
     pub repo: String,
-    /// The image among a release's files that this phone is written from.
-    #[serde(default = "recovery_image")]
-    pub asset: String,
+    /// The release asset, defaulting to `skyward-<codename>.img`.
+    pub asset: Option<String>,
 }
 
 /// How the phone's charging is stopped and started, so the recovery can keep
@@ -225,10 +237,6 @@ pub struct Charging {
     /// partition, which a recovery may never open.
     #[serde(default)]
     pub cache: Option<String>,
-}
-
-fn recovery_image() -> String {
-    "skyward-bronco.img".into()
 }
 
 /// Where a phone's ROM publishes its newest full system package.
@@ -278,6 +286,14 @@ pub struct Wipe {
 /// The data partition, which the folders erasing takes in are in.
 const DATA: &str = "/data";
 
+/// Whether `path` is written from the top of the tree, as every path a
+/// phone keeps is. `Path::is_absolute` asks for a drive as well on Windows,
+/// where a configuration is still read: the preview tool reads one, and a
+/// packer built there reads the one it is given.
+fn from_the_top(path: &Path) -> bool {
+    path.has_root()
+}
+
 /// The vibration motor, played through the kernel's force-feedback events:
 /// its click, a waveform its driver keeps or one made from samples at the
 /// motor's resonant frequency, which the driver plays as they are given,
@@ -325,6 +341,15 @@ pub struct Logd {
     pub libraries: Vec<String>,
 }
 
+/// Libraries of the phone's own partitions to put beside the recovery's
+/// own before the programs that use the phone's keys start.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Libraries {
+    /// Each an absolute path to the file the phone keeps, which is put
+    /// under the recovery's own library folder as the name it has.
+    pub paths: Vec<String>,
+}
+
 /// Files the phone's own init hands to one account as it boots, each given
 /// the same mode, as a run of its chown and chmod lines does: device nodes,
 /// and the kernel's switches that the phone's own programs open.
@@ -347,11 +372,26 @@ pub struct Device {
     #[serde(default = "default_true")]
     pub ab: bool,
     /// SoC marketing name shown on the About page.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "soc_name")]
     pub soc: Option<String>,
     /// System property that carries the vendor OS version.
     #[serde(default = "default_os_version_prop")]
     pub os_version_prop: String,
+}
+
+/// Upstream device files give the translated names together. The recovery
+/// uses the English marketing name for either form.
+fn soc_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Name {
+        Plain(String),
+        Translated { en: String },
+    }
+
+    Ok(Option::<Name>::deserialize(deserializer)?.map(|name| match name {
+        Name::Plain(name) | Name::Translated { en: name } => name,
+    }))
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -575,6 +615,14 @@ pub fn codename(text: &str) -> Result<String> {
 }
 
 impl DeviceConfig {
+    /// The release source for updating the recovery itself.
+    pub fn recovery_update(&self) -> Option<&RecoveryUpdate> {
+        match &self.update {
+            Some(Update::Recovery(update)) => Some(update),
+            _ => None,
+        }
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
         let text = std::fs::read_to_string(p)
@@ -588,7 +636,7 @@ impl DeviceConfig {
             let path = Path::new(log);
             let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
             ensure!(
-                path.is_absolute() && plain && path.starts_with(DATA) && path != Path::new(DATA),
+                from_the_top(path) && plain && path.starts_with(DATA) && path != Path::new(DATA),
                 "[wipe] logs: {log} is not a folder inside {DATA}"
             );
         }
@@ -638,7 +686,7 @@ impl DeviceConfig {
                 ensure!(length > 0, "[haptics] length: a click of {length} ms is no click");
             }
             if let Some(file) = &haptics.resonance {
-                ensure!(Path::new(file).is_absolute(), "[haptics] resonance: {file} is not an absolute path");
+                ensure!(from_the_top(Path::new(file)), "[haptics] resonance: {file} is not an absolute path");
             }
             let Strength { lightest, strongest } = haptics.strength;
             ensure!(
@@ -650,7 +698,14 @@ impl DeviceConfig {
             for library in &logd.libraries {
                 let path = Path::new(library);
                 let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
-                ensure!(path.is_absolute() && plain && path.file_name().is_some(), "[logd] libraries: {library} is not an absolute path to a file");
+                ensure!(from_the_top(path) && plain && path.file_name().is_some(), "[logd] libraries: {library} is not an absolute path to a file");
+            }
+        }
+        if let Some(libraries) = &cfg.libraries {
+            for library in &libraries.paths {
+                let path = Path::new(library);
+                let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
+                ensure!(from_the_top(path) && plain && path.file_name().is_some(), "[libraries] paths: {library} is not an absolute path to a file");
             }
         }
         for owners in &cfg.owners {
@@ -662,20 +717,20 @@ impl DeviceConfig {
             for file in &owners.paths {
                 let path = Path::new(file);
                 let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
-                ensure!(path.is_absolute() && plain && path.file_name().is_some(), "[[owners]] paths: {file} is not an absolute path to a file");
+                ensure!(from_the_top(path) && plain && path.file_name().is_some(), "[[owners]] paths: {file} is not an absolute path to a file");
             }
         }
         if let Some(charging) = &cfg.charging {
             ensure!(
-                Path::new(&charging.switch).is_absolute(),
+                from_the_top(Path::new(&charging.switch)),
                 "[charging] switch: {} is not an absolute path",
                 charging.switch
             );
             if let Some(system) = &charging.system {
-                ensure!(Path::new(system).is_absolute(), "[charging] system: {system} is not an absolute path");
+                ensure!(from_the_top(Path::new(system)), "[charging] system: {system} is not an absolute path");
             }
             if let Some(cache) = &charging.cache {
-                ensure!(Path::new(cache).is_absolute(), "[charging] cache: {cache} is not an absolute path");
+                ensure!(from_the_top(Path::new(cache)), "[charging] cache: {cache} is not an absolute path");
             }
         }
         if let Some(rom) = &cfg.rom {
@@ -713,7 +768,7 @@ impl DeviceConfig {
                         );
                         ensure!(plain && !file.path.is_empty(), "[wlan] firmware: {} is not a path from the top of {partition}", file.path);
                     }
-                    None => ensure!(path.is_absolute(), "[wlan] firmware: {} is not an absolute path", file.path),
+                    None => ensure!(from_the_top(path), "[wlan] firmware: {} is not an absolute path", file.path),
                 }
             }
         }
@@ -744,6 +799,29 @@ mod tests {
         assert_eq!((cfg.firmware, cfg.wlan, cfg.update), (None, None, None), "a phone may have none of them");
         assert_eq!(cfg.rom, None, "nor a ROM feed");
         assert_eq!(cfg.logd, None, "a recovery's own logd usually has all it needs");
+    }
+
+    #[test]
+    fn the_soc_name_accepts_both_device_config_formats() {
+        for name in [
+            r#""Snapdragon""#,
+            r#"{ hans = "骁龙", hant = "驍龍", en = "Snapdragon" }"#,
+        ] {
+            let cfg = DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\nsoc = {name}")).unwrap();
+            assert_eq!(cfg.device.soc.as_deref(), Some("Snapdragon"));
+        }
+    }
+
+    #[test]
+    fn stock_update_servers_and_recovery_releases_use_their_own_configurations() {
+        let config = |source| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\n[update]\n{source}")).unwrap();
+        let system = config(r#"server = "https://update.example/system""#);
+        assert!(matches!(system.update, Some(Update::System { .. })));
+        assert!(system.recovery_update().is_none());
+        let recovery = config(r#"repo = "owner/skyward""#);
+        let release = recovery.recovery_update().unwrap();
+        assert_eq!(release.repo, "owner/skyward");
+        assert_eq!(release.asset, None);
     }
 
     #[test]
@@ -788,6 +866,15 @@ mod tests {
         let with = |library: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\n[logd]\nlibraries = [\"{library}\"]\n"));
         assert!(with("/mnt/system/system/lib64/libcap.so").is_ok());
         for bad in ["lib64/libcap.so", "/", "/mnt/system/../lib64/libcap.so", ""] {
+            assert!(with(bad).is_err(), "{bad} is refused");
+        }
+    }
+
+    #[test]
+    fn a_library_for_the_keys_is_an_absolute_path_to_a_file() {
+        let with = |library: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\n[libraries]\npaths = [\"{library}\"]\n"));
+        assert!(with("/vendor/lib64/hw/libqtigatekeeper.so").is_ok());
+        for bad in ["vendor/lib64/hw/libqtigatekeeper.so", "/", "/vendor/../lib64/x.so", ""] {
             assert!(with(bad).is_err(), "{bad} is refused");
         }
     }

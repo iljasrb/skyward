@@ -80,6 +80,9 @@ const SYSTEM: u32 = 1000;
 /// thing later.
 const INTERFACE_WAIT: Duration = Duration::from_secs(60);
 
+/// How often the interface is looked for, and asked to be taken up.
+const INTERFACE_POLL: Duration = Duration::from_millis(100);
+
 /// How long the supplicant may take to open its control socket.
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
 
@@ -143,11 +146,20 @@ impl Worker {
     /// driver's modules are found in, `libraries` the bundle of the vendor
     /// interface's libraries, and `servers` where the DNS servers the
     /// network gives are kept for whoever looks names up.
-    pub fn start(cfg: Config, modules: Vec<PathBuf>, libraries: Option<PathBuf>, servers: Servers) -> Result<Worker> {
+    pub fn start(
+        cfg: Config,
+        modules: Vec<PathBuf>,
+        libraries: Option<PathBuf>,
+        servers: Servers,
+        services: &[skyward_config::Service],
+    ) -> Result<Worker> {
+        // Some device branches start their board-data daemon only after the
+        // recovery has prepared its socket directories and signaled readiness.
+        let waits_for_folders = services.iter().flat_map(|service| &service.args).any(|arg| arg.contains(FOLDERS));
         let (inbox, asked) = worker::telling().context("make the WLAN thread's inbox")?;
         let back = inbox.clone();
         let worker = worker::Worker::start("wlan", move |tell| {
-            let mut s = Station { cfg, modules, libraries, servers, state: Wlan::default(), running: None, back, tell };
+            let mut s = Station { cfg, modules, libraries, servers, waits_for_folders, state: Wlan::default(), running: None, back, tell };
             s.run(&asked);
         })?;
         Ok(Worker { inbox, worker })
@@ -239,6 +251,7 @@ struct Station {
     modules: Vec<PathBuf>,
     libraries: Option<PathBuf>,
     servers: Servers,
+    waits_for_folders: bool,
     state: Wlan,
     running: Option<Running>,
     /// What a thread asking for an address, or looking how far the
@@ -391,7 +404,7 @@ impl Station {
     }
 
     fn start(&self) -> Result<Running> {
-        bring_up(&self.cfg, &self.modules)?;
+        bring_up(&self.cfg, &self.modules, self.waits_for_folders)?;
         let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
@@ -787,7 +800,7 @@ impl Station {
 
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
-fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
+fn bring_up(cfg: &Config, modules: &[PathBuf], waits_for_folders: bool) -> Result<()> {
     let net = Path::new("/sys/class/net").join(&cfg.interface);
     if !net.exists() {
         for file in &cfg.firmware {
@@ -799,24 +812,39 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         for w in &cfg.writes {
             fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
         }
-        sockets()?;
-        wait_for_daemon()?;
-        ask_driver_to_load();
-        let until = Instant::now() + INTERFACE_WAIT;
-        while !net.exists() {
-            ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
-            thread::sleep(Duration::from_millis(100));
+        if waits_for_folders {
+            sockets()?;
+            wait_for_daemon()?;
+            ask_driver_to_load();
         }
     }
-    // The node is not the interface yet: the driver takes it down and up
-    // again as the firmware it starts with comes up, and until it settles
-    // even its address cannot be read.
     let until = Instant::now() + INTERFACE_WAIT;
+    while !net.exists() {
+        ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
+        thread::sleep(INTERFACE_POLL);
+    }
     while let Err(e) = iface::hardware_address(&cfg.interface) {
         ensure!(Instant::now() < until, "{} is there but cannot be read in {} seconds: {e}", cfg.interface, INTERFACE_WAIT.as_secs());
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(INTERFACE_POLL);
     }
-    iface::set_up(&cfg.interface, true)
+    // The driver makes its interface before it will take it up: on a cold
+    // start it is still handing the chip its firmware, and the open answers
+    // busy until that ends, seconds after the interface appears. Waiting
+    // for the interface alone left the first try to fail, and the screen to
+    // say so until the WLAN was asked for a second time.
+    loop {
+        match iface::set_up(&cfg.interface, true) {
+            Ok(()) => return Ok(()),
+            Err(e) if !still_coming_up(&e) || Instant::now() >= until => return Err(e),
+            Err(_) => thread::sleep(INTERFACE_POLL),
+        }
+    }
+}
+
+/// Whether what the driver answered says it has the interface but is not
+/// ready to have it taken up yet.
+fn still_coming_up(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| io.raw_os_error() == Some(libc::EBUSY))
 }
 
 /// Make the folders the phone's own WLAN programs keep their sockets in,

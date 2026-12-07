@@ -554,8 +554,21 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
     ensure!(!devices.is_empty(), "no partition to write");
     let mut outs = Vec::with_capacity(devices.len());
     for path in devices {
-        let mut f = OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("open {}", path.display()))?;
-        writable(&f).with_context(|| format!("let {} be written", path.display()))?;
+        let open = || OpenOptions::new().read(true).write(true).open(path);
+        let mut f = match open() {
+            Ok(f) => {
+                writable(&f).with_context(|| format!("let {} be written", path.display()))?;
+                f
+            }
+            // Some kernels refuse the write-mode open itself when the
+            // partition is marked read-only.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)) => {
+                let read = File::open(path).with_context(|| format!("open {} to check whether it is read-only", path.display()))?;
+                writable(&read).with_context(|| format!("let {} be written", path.display()))?;
+                open().with_context(|| format!("open {}", path.display()))?
+            }
+            Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+        };
         let size = f.seek(SeekFrom::End(0)).with_context(|| format!("find the size of {}", path.display()))?;
         outs.push((path, f, size));
     }

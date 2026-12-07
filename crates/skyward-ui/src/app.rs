@@ -32,6 +32,20 @@ use skyward_net::wlan::{Joined, Network, Power, Stage as Joining, Traffic, Wlan}
 use skyward_systems::{Overview, Who};
 use skyward_vab::{BootSlots, Hold, Slot, SnapshotState, Standing};
 
+mod scroll;
+mod split;
+
+/// Which pane of a split view currently holds hardware-key focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pane {
+    Sidebar,
+    Detail,
+}
+
+/// Beside the list of pages the field rises out of the page colour over
+/// this much of its pane's width, the list being of that colour.
+const FIELD_RISE: f32 = 0.3;
+
 /// The pages of the recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -1996,7 +2010,7 @@ impl Frame {
     /// them if they reach further.
     pub fn height(&self, t: &Theme) -> f32 {
         let h = self.canvas.h as f32;
-        let h = self.rows.as_ref().map_or(h, |r| h.max((r.bottom() + t.m.margin * 2.0).ceil()));
+        let h = self.rows.as_ref().map_or(h, |r| h.max((r.bottom() + t.m.bottom_margin).ceil()));
         h + self.dock.as_ref().map_or(0.0, |d| d.canvas.h as f32)
     }
 }
@@ -2068,6 +2082,8 @@ pub struct State {
     /// The phone keeps its recovery in a partition of each slot, which the
     /// install page then offers to keep Skyward in.
     pub recovery_partitions: bool,
+    /// Whether this phone has a configured source for recovery releases.
+    pub recovery_updates: bool,
     /// Skyward goes back into the recovery partitions an install writes
     /// over.
     pub keep_recovery: bool,
@@ -2245,6 +2261,7 @@ impl Default for State {
             script_output: Vec::new(),
             check_signature: false,
             recovery_partitions: false,
+            recovery_updates: false,
             keep_recovery: true,
             reflash: None,
             mounts: Ok(Vec::new()),
@@ -2340,7 +2357,7 @@ impl State {
     /// listed, and otherwise the name the tz database gives it.
     pub fn zone_name(&self) -> &str {
         match (self.zone_listed(), self.followed()) {
-            (Some(at), _) => &**TIME_ZONES[at].name,
+            (Some(at), _) => TIME_ZONES[at].name,
             (None, Some(system)) => &system.name,
             (None, None) => unreachable!("a zone chosen is one listed"),
         }
@@ -2420,7 +2437,7 @@ impl State {
     pub fn offers(&self, screen: Screen) -> bool {
         match screen {
             Screen::Wlan => self.wlan.is_some(),
-            Screen::SkywardUpdate => self.wlan.is_some() && self.recovery_partitions,
+            Screen::SkywardUpdate => self.wlan.is_some() && self.recovery_partitions && self.recovery_updates,
             Screen::Systems => self.dual_boot,
             // The Update page is the ROM's own feed; a phone whose ROM keeps
             // none has nothing to show there.
@@ -2690,10 +2707,10 @@ enum Press {
     /// A volume key, moving the light down the page or up it, and again at
     /// `next`.
     Volume { down: bool, next: u64 },
-    /// The power key on the control lit, from `at`, which it works as it
-    /// comes up; held long enough over an entry of the file manager, it
+    /// The power key on the control lit in `pane`, from `at`, which it works
+    /// as it comes up; held long enough over an entry of the file manager, it
     /// opens what can be done with the entry, as a long press does.
-    Power { spot: Spot, at: u64 },
+    Power { pane: Pane, spot: Spot, at: u64 },
     /// The power key on a swipe-to-confirm control, whose knob slides along
     /// its track at `track` from `at` while the key is held; let go once
     /// it has slid far enough, the control confirms.
@@ -3243,6 +3260,8 @@ pub struct App {
     cols: u32,
     /// The canvas the last page left was drawn on, to draw the next on.
     backdrop: Option<Canvas>,
+    /// Split-pane state, when the panel is wide enough for a sidebar.
+    split: Option<split::Split>,
     /// How round the screen's corners are, in pixels.
     corners: f32,
     dirty: bool,
@@ -3286,9 +3305,16 @@ impl App {
     }
 
     pub fn new(start: Screen, w: u32, h: u32, px_per_dp: f32) -> Self {
+        let split = crate::theme::is_split(w, h, px_per_dp).then(|| split::Split::new(w, h, px_per_dp));
+        let stack = if split.is_some() && start == Screen::Home {
+            vec![(Screen::Home, 0.0, Focus::Unset), (Screen::About, 0.0, Focus::Unset)]
+        } else {
+            vec![(start, 0.0, Focus::Unset)]
+        };
+        let hero = stack.last().expect("stack non-empty").0 == Screen::About;
         App {
             state: State::default(),
-            stack: vec![(start, 0.0, Focus::Unset)],
+            stack,
             frame: None,
             spots: None,
             // The touchscreen may run from the partitions fastboot leaves
@@ -3317,8 +3343,8 @@ impl App {
             pull: 0.0,
             bounce: None,
             cue: None,
-            title: title_fade(start == Screen::About),
-            bar: bar_fade(start == Screen::About),
+            title: title_fade(hero),
+            bar: bar_fade(hero),
             snap: false,
             glow: None,
             term: None,
@@ -3343,6 +3369,7 @@ impl App {
             stale: Vec::new(),
             cols: 0,
             backdrop: None,
+            split,
             corners: 0.0,
             dirty: true,
             w,
@@ -3357,11 +3384,81 @@ impl App {
         self.corners = radius;
     }
 
-    pub fn theme(&self) -> Theme {
-        if self.state.dark {
-            Theme::dark(self.w, self.h, self.px_per_dp)
+    /// Whether the UI is currently presenting the split view.
+    fn split_active(&self) -> bool {
+        self.split.is_some() && self.stack[0].0 == Screen::Home
+    }
+
+    /// Width of the active detail page canvas (`detail_w` in split view, `self.w` otherwise).
+    fn pane_w(&self) -> u32 {
+        match &self.split {
+            Some(sp) if self.stack[0].0 == Screen::Home => sp.detail_w,
+            _ => self.w,
+        }
+    }
+
+    /// How far in from its left edge, in pixels, the About page's field
+    /// rises out of the page colour: beside the list of pages, a part of
+    /// its pane; on a page that fills the screen, not at all.
+    fn field_rise(&self) -> usize {
+        match &self.split {
+            Some(sp) if self.split_active() => (sp.detail_w as f32 * FIELD_RISE).round() as usize,
+            _ => 0,
+        }
+    }
+
+    /// Minimum stack depth in the current layout mode (`2` in split view, `1` otherwise).
+    fn min_stack(&self) -> usize {
+        if self.split_active() { 2 } else { 1 }
+    }
+
+    /// Whether an edge-swipe back gesture can leave the current page.
+    fn can_edge_back(&self) -> bool {
+        self.stack.len() > self.min_stack() || (self.split_active() && self.screen() == Screen::Search)
+    }
+
+    /// Drop width-dependent rendering caches when switching between fullscreen and split view.
+    fn reset_split_caches(&mut self) {
+        self.dither = None;
+        self.backdrop = None;
+        self.layer = None;
+        self.turn = None;
+        self.drawn.clear();
+        self.spare.clear();
+        self.chip = None;
+        self.button_chip = None;
+        self.titles = None;
+        self.search_words = None;
+    }
+
+    /// Transition to the root recovery view (`[Home, About]` on split, `[Home]` on phone).
+    fn go_home(&mut self) {
+        if self.split.is_some() {
+            let outgoing = (!self.split_active()).then(|| self.snapshot_turn(true)).flatten();
+            let sp = self.split.as_mut().expect("checked above");
+            sp.stop_motion();
+            sp.invalidate_frame();
+            sp.active = Some(Screen::About);
+            sp.before_search = None;
+            sp.scroll = 0.0;
+            sp.key_pane = Pane::Sidebar;
+            sp.turn = outgoing;
+            sp.snap = true;
+            self.stack = vec![(Screen::Home, 0.0, Focus::Unset), (Screen::About, 0.0, Focus::Unset)];
+            self.reset_split_caches();
         } else {
-            Theme::light(self.w, self.h, self.px_per_dp)
+            self.stack = vec![(Screen::Home, 0.0, Focus::Unset)];
+        }
+        self.settle_page();
+        self.refresh();
+    }
+
+    pub fn theme(&self) -> Theme {
+        let w = self.pane_w();
+        if self.state.dark {
+            Theme::dark(w, self.h, self.px_per_dp)
+        } else {
+            Theme::light(w, self.h, self.px_per_dp)
         }
     }
 
@@ -3415,12 +3512,16 @@ impl App {
         };
         let repeat = match self.button {
             Some((_, Press::Volume { next, .. })) => Some(next),
-            Some((_, Press::Power { spot: Spot { stop: Stop::Hit(Action::OpenEntry(_)), .. }, at })) => Some(at + LONG_PRESS_MS),
+            Some((_, Press::Power { spot: Spot { stop: Stop::Hit(Action::OpenEntry(_)), .. }, at, .. })) => Some(at + LONG_PRESS_MS),
             _ => None,
         };
         let blink = self.blink_at(now).filter(|_| self.display_on).map(|(_, next)| next);
         let chord = self.chord.map(|(_, at)| at + CHORD_MS);
-        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord].into_iter().flatten().min()
+        let sidebar = self.split.as_ref().filter(|_| self.split_active()).and_then(|sp| sp.has_deadline(now));
+        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, sidebar]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Whether a text field's cursor shows at `now`, and when it next turns;
@@ -3490,15 +3591,17 @@ impl App {
         // the power key, opens what can be done with it, a folder as much as
         // a file, with a tap of the motor.
         if let Drag::Press { action: Some(Action::OpenEntry(i)), at, .. } = self.drag
-            && now >= at + LONG_PRESS_MS {
-                self.drag = Drag::Held;
-                fx.extend(self.held_entry(i));
-            }
-        if let Some((key, Press::Power { spot: Spot { stop: Stop::Hit(Action::OpenEntry(i)), .. }, at })) = self.button
-            && now >= at + LONG_PRESS_MS {
-                self.button = Some((key, Press::Spent));
-                fx.extend(self.held_entry(i));
-            }
+            && now >= at + LONG_PRESS_MS
+        {
+            self.drag = Drag::Held;
+            fx.extend(self.held_entry(i));
+        }
+        if let Some((key, Press::Power { spot: Spot { stop: Stop::Hit(Action::OpenEntry(i)), .. }, at, .. })) = self.button
+            && now >= at + LONG_PRESS_MS
+        {
+            self.button = Some((key, Press::Spent));
+            fx.extend(self.held_entry(i));
+        }
         let active = *self.active.get_or_insert(now);
         if let (true, Some(after)) = (self.display_on, SCREEN_OFF[self.state.screen_off]) {
             let idle = now.saturating_sub(active);
@@ -3546,25 +3649,12 @@ impl App {
                 self.dirty = true;
             }
         }
-        if let Some(fling) = self.fling {
-            let (y, done) = fling.at(now);
-            let next = y.clamp(0.0, self.max_scroll());
-            let top = self.top_mut();
-            if next != top.1 {
-                top.1 = next;
-                self.dirty = true;
-            }
-            if next != y {
-                // The glide ran into an end: the speed it had left throws
-                // the page past it, and it springs back.
-                let speed = fling.velocity(now);
-                let period = if speed.abs() <= self.theme().m.dp(HARD_BOUNCE_DP) { 0.4 } else { 0.55 };
-                self.bounce = Some(Spring::new(now, 0.0, speed, period));
-                self.fling = None;
-            } else if done {
-                self.fling = None;
-                self.settle_fold(now);
-            }
+        let max = self.max_scroll();
+        let hard_bounce = self.theme().m.dp(HARD_BOUNCE_DP);
+        let mut s = self.top().1;
+        if scroll::tick(&mut s, &mut self.fling, &mut self.bounce, &mut self.seek, self.frame.as_ref(), max, hard_bounce, now) {
+            self.top_mut().1 = s;
+            self.dirty = true;
         }
         if let Some((glide, pitch, scrolled)) = self.glide {
             let (y, done) = glide.at(now);
@@ -3573,24 +3663,6 @@ impl App {
                 self.scroll_rows(rows - scrolled);
             }
             self.glide = if done { None } else { Some((glide, pitch, rows)) };
-        }
-        if let Some(b) = self.bounce {
-            self.dirty = true;
-            if b.at(now).1 {
-                self.bounce = None;
-            }
-        }
-        if let Some((target, spring)) = self.seek {
-            let (off, done) = spring.at(now);
-            let at = if done { target } else { (target + off).clamp(0.0, self.max_scroll()) };
-            let top = self.top_mut();
-            if top.1 != at {
-                top.1 = at;
-                self.dirty = true;
-            }
-            if done {
-                self.seek = None;
-            }
         }
         // The power key held on a swipe-to-confirm control slides its knob.
         if let Some((_, Press::Slide { which, track, at })) = self.button {
@@ -3604,10 +3676,12 @@ impl App {
         // A volume key held moves the light on and on, once the page it
         // last moved on has been drawn.
         if let Some((key, Press::Volume { down, next })) = self.button
-            && now >= next && self.frame.is_some() {
-                self.button = Some((key, Press::Volume { down, next: now + REPEAT_MS }));
-                fx.extend(self.volume(down, now));
-            }
+            && now >= next
+            && self.pane_frame(self.focus_pane()).is_some()
+        {
+            self.button = Some((key, Press::Volume { down, next: now + REPEAT_MS }));
+            fx.extend(self.volume(down, now));
+        }
         if let Some((_, _, s)) = self.cue {
             self.dirty = true;
             if s.at(now).1 {
@@ -3625,6 +3699,9 @@ impl App {
             }
         }
         self.follow_scroll(now);
+        if self.split_active() {
+            self.tick_sidebar(now);
+        }
         fx
     }
 
@@ -3638,16 +3715,8 @@ impl App {
     /// once the content slides under it. On the About page both come once
     /// the version has faded out.
     fn bar_wanted(&self) -> Option<(bool, bool)> {
-        let fr = self.frame.as_ref()?;
         let t = self.theme();
-        let scroll = self.top().1;
-        Some(if fr.hero.is_some() {
-            let gone = scroll >= t.m.dp(ABOUT_LOGO_DP) - widgets::bar_bottom(&t);
-            (gone, gone)
-        } else {
-            let under = (fr.content_top - widgets::bar_bottom(&t) - t.m.dp(20.0)).max(0.0);
-            (fr.header && fr.title_lift(scroll) >= t.m.dp(TITLE_FADE_DP), scroll > under)
-        })
+        scroll::bar_wanted(self.frame.as_ref(), self.top().1, &t)
     }
 
     /// Bring the bar and its title in or out as the page scrolls.
@@ -3663,11 +3732,7 @@ impl App {
     /// How far past its end the page shows at `now`: negative past the
     /// top, positive past the bottom.
     fn overscroll(&self, now: u64) -> f32 {
-        if self.pull != 0.0 {
-            motion::rubber(self.pull, self.h as f32)
-        } else {
-            self.bounce.map_or(0.0, |b| b.at(now).0)
-        }
+        scroll::overscroll(self.pull, self.bounce, self.h, now)
     }
 
     pub fn display_on(&self) -> bool {
@@ -3785,6 +3850,9 @@ impl App {
         self.morph = None;
         self.row_press = None;
         self.row_art = None;
+        if let Some(sp) = &mut self.split {
+            sp.stop_motion();
+        }
         self.end_turn();
     }
 
@@ -3794,6 +3862,7 @@ impl App {
             self.backdrop = Some(turn.left);
             self.dirty = true;
         }
+        self.end_split_transitions();
     }
 
     /// Something laid over the page changed (the clock): compose again.
@@ -3811,6 +3880,9 @@ impl App {
         self.shown = None;
         self.layer = None;
         self.spare.extend(self.drawn.drain(..).map(|(_, c)| c));
+        if let Some(sp) = &mut self.split {
+            sp.invalidate_frame();
+        }
         self.dirty = true;
     }
 
@@ -3886,9 +3958,7 @@ impl App {
     /// Fastboot has stopped and the recovery is up: its pages start again
     /// from the home page, which nothing can go back from to fastboot.
     pub fn enter_recovery(&mut self) {
-        self.stack = vec![(Screen::Home, 0.0, Focus::Unset)];
-        self.settle_page();
-        self.refresh();
+        self.go_home();
     }
 
     /// How many rows and columns the terminal's screen holds.
@@ -4069,6 +4139,7 @@ impl App {
         match asked {
             true => {
                 self.stack = vec![(Screen::PartWork, 0.0, Focus::Unset)];
+                self.reset_split_caches();
                 self.settle_page();
             }
             false => self.open(Screen::PartWork),
@@ -4424,6 +4495,7 @@ impl App {
     pub fn erase_started(&mut self, reset: bool, asked: bool, parts: Vec<Part>) {
         self.state.erase = Erase { reset, asked, parts, done: 0, progress: None, outcome: None };
         self.stack = vec![(Screen::Erase, 0.0, Focus::Unset)];
+        self.reset_split_caches();
         self.settle_page();
         self.refresh();
     }
@@ -4707,13 +4779,16 @@ impl App {
     /// it on screen, the rest as they come into view; or, where only some
     /// rows changed, those rows.
     pub fn frame(&mut self, f: &Fonts, info: &DeviceInfo) -> &Frame {
-        self.render(f, info, self.w)
+        let w = self.pane_w();
+        self.render(f, info, w)
     }
 
     /// [`App::frame`], drawing of a page rendered anew only its columns
     /// from the left edge to `wide`.
     fn render(&mut self, f: &Fonts, info: &DeviceInfo, wide: u32) -> &Frame {
         Lang::speak(self.state.lang);
+        let w = self.pane_w();
+        let hide_root_back = self.split_active() && self.stack.len() <= 2;
         if self.frame.is_some() && !self.stale.is_empty() {
             let t = self.theme();
             let screen = self.screen();
@@ -4724,21 +4799,28 @@ impl App {
                 let mut canvas = self.frame.take().expect("checked above").canvas;
                 assert_eq!(canvas.h, fresh.canvas.h, "a page drawn again in part is as tall as it was");
                 canvas.replace(&fresh.canvas);
-                self.frame = Some(Frame { canvas, ..fresh });
+                let mut frame = Frame { canvas, ..fresh };
+                if hide_root_back {
+                    frame.back = false;
+                }
+                self.frame = Some(frame);
             }
         }
         if self.frame.is_none() {
             let t = self.theme();
             let screen = self.screen();
             let first = self.top().1.max(0.0) as u32;
-            let band = Band { rows: (first, first + self.h), cols: (0, wide.min(self.w)) };
+            let band = Band { rows: (first, first + self.h), cols: (0, wide.min(w)) };
             let cx = Ctx { t: &t, f, info, state: &self.state, term: self.term.as_ref(), band: Some(band) };
             let mut frame = pages::render(screen, &cx);
+            if hide_root_back {
+                frame.back = false;
+            }
             // A page drawn in part across holds its rows whole, the columns
             // of them drawn on as they are needed.
             self.cols = frame.canvas.cols().end;
-            if self.cols < self.w {
-                let mut whole = Canvas::unfilled(self.w, frame.canvas.h, frame.canvas.held());
+            if self.cols < w {
+                let mut whole = Canvas::unfilled(w, frame.canvas.h, frame.canvas.held());
                 whole.replace(&frame.canvas);
                 frame.canvas = whole;
             }
@@ -4756,8 +4838,9 @@ impl App {
 
     /// The current page rendered, all of it drawn.
     pub fn whole_frame(&mut self, f: &Fonts, info: &DeviceInfo) -> &Frame {
+        let w = self.pane_w();
         let h = self.frame(f, info).canvas.h;
-        self.draw_cols(f, info, self.w);
+        self.draw_cols(f, info, w);
         self.draw_rows(f, info, 0.0, h as f32);
         self.frame.as_ref().expect("rendered above")
     }
@@ -4768,24 +4851,29 @@ impl App {
     /// it scrolls into view; that done, make the About page field's dither,
     /// for that page to open without making it. Whether any is left to do.
     pub fn draw_ahead(&mut self, f: &Fonts, info: &DeviceInfo) -> bool {
+        let w = self.pane_w();
+        let rise = self.field_rise();
         let Some(frame) = &self.frame else { return false };
         let (held, h) = (frame.canvas.held(), frame.canvas.h);
-        if self.cols < self.w {
-            self.draw_cols(f, info, self.w);
+        if self.cols < w {
+            self.draw_cols(f, info, w);
         } else if held.end < h {
             self.draw_rows(f, info, held.end as f32, (held.end + 1) as f32);
         } else if held.start > 0 {
             self.draw_rows(f, info, (held.start - 1) as f32, held.start as f32);
-        } else if self.dither.is_none() {
-            self.dither = Some(glow::Dither::new(self.w as usize, self.h as usize));
+        } else if self.dither.as_ref().is_none_or(|d| !d.matches(w as usize, self.h as usize, rise)) {
+            self.dither = Some(glow::Dither::rising(w as usize, self.h as usize, rise));
         }
-        self.cols < self.w || self.frame.as_ref().is_some_and(|fr| !fr.canvas.whole()) || self.dither.is_none()
+        self.cols < w
+            || self.frame.as_ref().is_some_and(|fr| !fr.canvas.whole())
+            || self.dither.as_ref().is_none_or(|d| !d.matches(w as usize, self.h as usize, rise))
     }
 
     /// Draw the columns of the current page's rows drawn from where they
     /// were drawn to, on to `wide`.
     fn draw_cols(&mut self, f: &Fonts, info: &DeviceInfo, wide: u32) {
-        let wide = wide.min(self.w);
+        let w = self.pane_w();
+        let wide = wide.min(w);
         let Some(frame) = &self.frame else { return };
         if self.cols >= wide {
             return;
@@ -4819,11 +4907,12 @@ impl App {
         if bands.is_empty() {
             return;
         }
-        self.draw_cols(f, info, self.w);
+        let w = self.pane_w();
+        self.draw_cols(f, info, w);
         let t = self.theme();
         let screen = self.screen();
         for rows in bands {
-            let band = Band { rows, cols: (0, self.w) };
+            let band = Band { rows, cols: (0, w) };
             let cx = Ctx { t: &t, f, info, state: &self.state, term: self.term.as_ref(), band: Some(band) };
             let part = pages::render(screen, &cx).canvas;
             self.frame.as_mut().expect("drawn above").canvas.join(&part);
@@ -4845,6 +4934,7 @@ impl App {
     /// while a cable has just gone in, both as dark as the content stands
     /// as the panel goes off or comes up.
     pub fn compose(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, clock: &str, now: u64) {
+        Lang::speak(self.state.lang);
         let charge = self.charging.as_ref().map_or(0.0, |c| c.shown.level(now));
         if charge < 1.0 {
             self.compose_page(out, f, info, clock, now);
@@ -4858,12 +4948,22 @@ impl App {
     /// The charging screen, `level` of the way over the page drawn on `out`.
     fn compose_charging(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, level: f32, now: u64) {
         let battery = info.battery.as_ref().expect("a cable went in on a phone whose battery is read");
-        let (t, lang) = (self.theme(), self.state.lang);
+        let (t, lang) = (self.full_theme(), self.state.lang);
         if !self.charge_art.as_ref().is_some_and(|a| a.shows(lang, battery)) {
             self.charge_art = Some(charge::Art::new(f, &t.m, lang, battery).expect("the screens' face takes the charging screen's weight"));
         }
         let since = self.charging.as_ref().map_or(now, |c| c.since);
-        let dither = self.dither.get_or_insert_with(|| glow::Dither::new(out.w as usize, out.h as usize));
+        let dither = match &mut self.split {
+            Some(sp) => sp
+                .charge_dither
+                .get_or_insert_with(|| glow::Dither::new(out.w as usize, out.h as usize)),
+            None => {
+                if self.dither.as_ref().is_none_or(|d| !d.matches(out.w as usize, out.h as usize, 0)) {
+                    self.dither = Some(glow::Dither::new(out.w as usize, out.h as usize));
+                }
+                self.dither.as_mut().expect("inserted above")
+            }
+        };
         let art = self.charge_art.as_ref().expect("drawn above");
         if level >= 1.0 {
             charge::draw(out, art, &t.m, battery.level, now.saturating_sub(since), dither);
@@ -4878,11 +4978,71 @@ impl App {
     /// title fading as it scrolls, the bar and its title over a scrolled
     /// page, the `<`, the page sliding in or out over or under the page
     /// left, the status bar, any message, and the back cue while a swipe
-    /// from an edge is under way.
+    /// from an edge is under way. On wide landscape tablets in root view,
+    /// composes the navigation sidebar on the left and the detail pane on
+    /// the right before overlaying the full-width status bar and toast.
     fn compose_page(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, clock: &str, now: u64) {
+        if self.toast.as_ref().is_some_and(|m| now >= m.1) {
+            self.toast = None;
+        }
+        if self.split_active() {
+            self.morph = None;
+            self.compose_sidebar(f, info, now);
+            let mut detail = self
+                .split
+                .as_mut()
+                .map(|sp| std::mem::replace(&mut sp.detail_canvas, Canvas::new(0, 0)))
+                .expect("split view active");
+            self.compose_detail(&mut detail, f, info, now);
+            {
+                let sp = self.split.as_mut().expect("split view active");
+                sp.compose_split(out, &detail, self.corners, now);
+                sp.detail_canvas = detail;
+            }
+            let full_t = self.full_theme();
+            self.draw_back_cue(out, &full_t, now);
+            widgets::status_bar(out, &full_t, f, &self.bar(clock, info), full_t.pal.status);
+            if let Some((text, _)) = &self.toast {
+                widgets::toast(out, &full_t, f, text);
+            }
+            return;
+        }
+        if self.morph.is_some() {
+            let w = self.pane_w();
+            let opening = self.turn.as_ref().is_some_and(|t| !t.back);
+            self.render(f, info, if opening { 0 } else { w });
+            let screen = self.screen();
+            let caret_on = match self.frame.as_ref().is_some_and(|fr| fr.caret.is_some()) {
+                true => self.caret_up(screen, now),
+                false => {
+                    self.blink = None;
+                    self.caret_shown = false;
+                    false
+                }
+            };
+            if let Some(m) = &self.morph {
+                if !m.at(now).1 {
+                    return self.compose_morph(out, f, info, clock, now, caret_on);
+                }
+                self.morph = None;
+            }
+        }
+        self.compose_detail(out, f, info, now);
+        let t = self.theme();
+        self.draw_back_cue(out, &t, now);
+        widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
+        if let Some((text, _)) = &self.toast {
+            widgets::toast(out, &t, f, text);
+        }
+    }
+
+    /// Compose the active content pane onto `out` (width `pane_w()`), including
+    /// its scrolling/sliding transitions and edge-swipe back cue.
+    fn compose_detail(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, now: u64) {
+        let w = self.pane_w();
         // A page opened is drawn from its left edge as it slides in.
         let opening = self.turn.as_ref().is_some_and(|t| !t.back);
-        self.render(f, info, if opening { 0 } else { self.w });
+        self.render(f, info, if opening { 0 } else { w });
         let screen = self.screen();
         let scroll = self.top().1;
         let offset = (scroll + self.overscroll(now)).round();
@@ -4894,18 +5054,15 @@ impl App {
                 false
             }
         };
-        if let Some(m) = &self.morph {
-            if !m.at(now).1 {
-                return self.compose_morph(out, f, info, clock, now, caret_on);
-            }
-            self.morph = None;
-        }
         let t = self.theme();
+        if self.frame.as_ref().is_some_and(|fr| fr.hero.is_some()) {
+            let look = t.hero.glow;
+            if self.glow.as_ref().is_none_or(|g| !std::ptr::eq(g.look(), look)) {
+                self.glow = Some(GlowClock::new(look, now));
+            }
+        }
         if let Some((which, track)) = self.knob.take() {
             self.paint_knob(&t, f, which, track);
-        }
-        if self.toast.as_ref().is_some_and(|m| now >= m.1) {
-            self.toast = None;
         }
         let title = self.frame.as_ref().expect("rendered above").title;
         let key = (title, self.state.dark);
@@ -4935,9 +5092,9 @@ impl App {
             // early in the slide; all of it once a row of it is held.
             let wide = match (slide, &self.turn) {
                 (Some((at, _, _)), Some(turn)) if !turn.back && self.row_press.is_none() => {
-                    (self.w - at.clamp(0, self.w as i32) as u32).max(self.cols + self.w / 4)
+                    (w - at.clamp(0, w as i32) as u32).max(self.cols + w / 4)
                 }
-                _ => self.w,
+                _ => w,
             };
             self.draw_cols(f, info, wide);
             self.draw_rows(f, info, offset, offset + self.h as f32);
@@ -4947,13 +5104,13 @@ impl App {
         // before then never waits for it.
         if let (Some(press), None) = (self.row_press.filter(|p| now >= p.rise), &self.row_art) {
             let page = &self.frame.as_ref().expect("rendered above").canvas;
-            let (x, y, w, h) = row_part(press.rect, page);
+            let (x, y, rw, rh) = row_part(press.rect, page);
             let pressed = t.pressed();
-            let band = Band { rows: (y, y + h), cols: (x, x + w) };
+            let band = Band { rows: (y, y + rh), cols: (x, x + rw) };
             let cx = Ctx { t: &pressed, f, info, state: &self.state, term: self.term.as_ref(), band: Some(band) };
             let down = pages::render(screen, &cx).canvas;
             assert_eq!((down.w, down.h), (page.w, page.h), "a page held down is laid out as it was");
-            self.row_art = Some((page.crop(x, y, w, h), down.crop(x, y, w, h)));
+            self.row_art = Some((page.crop(x, y, rw, rh), down.crop(x, y, rw, rh)));
         }
         let view = View {
             scroll,
@@ -4965,6 +5122,7 @@ impl App {
             row: self.row_press.map_or(0.0, |p| p.level(now)),
             pressing: self.pressing(),
         };
+        let slide_corners = if self.split_active() { 0.0 } else { self.corners };
         match slide {
             Some((at, shift, dim)) => {
                 // The page shown is drawn on its own canvas, once for as
@@ -4973,22 +5131,25 @@ impl App {
                 // A page opened shows nothing of itself until its edge comes
                 // in from the right: the page left alone shows.
                 let back = self.turn.as_ref().expect("sliding").back;
-                if !back && at >= self.w as i32 {
+                if !back && at >= w as i32 {
                     let left = &self.turn.as_ref().expect("sliding").left;
-                    out.slide(left, left, at, shift, dim, self.corners);
+                    out.slide(left, left, at, shift, dim, slide_corners);
                 } else {
                     let still = self.frame.as_ref().is_some_and(|fr| fr.hero.is_none());
                     let page = match self.layer.take() {
-                        Some((shown, c)) if still && shown == view => c,
+                        Some((shown, c)) if still && shown == view && c.w == out.w && c.h == out.h => c,
                         kept => {
-                            let mut c = kept.map(|(_, c)| c).unwrap_or_else(|| Canvas::new(out.w, out.h));
+                            let mut c = kept
+                                .map(|(_, c)| c)
+                                .filter(|c| c.w == out.w && c.h == out.h)
+                                .unwrap_or_else(|| Canvas::new(out.w, out.h));
                             self.paint_page(&mut c, &t, Some((f, info)), &view);
                             c
                         }
                     };
                     let turn = self.turn.as_ref().expect("sliding");
                     let (front, behind) = if back { (&turn.left, &page) } else { (&page, &turn.left) };
-                    out.slide(front, behind, at, shift, dim, self.corners);
+                    out.slide(front, behind, at, shift, dim, slide_corners);
                     self.layer = Some((view, page));
                 }
             }
@@ -4998,19 +5159,19 @@ impl App {
             }
         }
         self.shown = Some(view);
+    }
 
-        widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
-        if let Some((text, _)) = &self.toast {
-            widgets::toast(out, &t, f, text);
-        }
+    /// Draw the active or receding edge-swipe back cue along the physical
+    /// left or right screen edge.
+    fn draw_back_cue(&self, out: &mut Canvas, t: &Theme, now: u64) {
         match self.drag {
             Drag::Edge { start, from_left, armed, x, cy } => {
                 let travel = if from_left { x - start } else { start - x };
-                widgets::back_cue(out, &t, from_left, cy, widgets::back_cue_depth(&t, travel), armed);
+                widgets::back_cue(out, t, from_left, cy, widgets::back_cue_depth(t, travel), armed);
             }
             _ => {
                 if let Some((from_left, cy, s)) = self.cue {
-                    widgets::back_cue(out, &t, from_left, cy, s.at(now).0.max(0.0), false);
+                    widgets::back_cue(out, t, from_left, cy, s.at(now).0.max(0.0), false);
                 }
             }
         }
@@ -5023,6 +5184,7 @@ impl App {
     fn paint_page(&mut self, out: &mut Canvas, t: &Theme, fresh: Option<(&Fonts, &DeviceInfo)>, view: &View) {
         let m = t.m;
         let screen = self.screen();
+        let rise = self.field_rise();
         let (scroll, offset, pressing) = (view.scroll, view.offset, view.pressing);
         // The light goes over its control, in the part of the screen the
         // control is drawn in, under whatever is laid over that part.
@@ -5050,8 +5212,14 @@ impl App {
             let glow = self.glow.as_ref().expect("the About page keeps its field");
             let fade = (1.0 - scroll / m.dp(ABOUT_FIELD_DP)).clamp(0.0, 1.0);
             let top = (widgets::bar_bottom(t) + m.dp(ABOUT_FIELD_DP)) / m.h as f32;
-            let field = glow::sample(glow, out.w as usize, out.h as usize, FIELD_CELL, top, t.pal.bg, fade);
-            let dither = self.dither.get_or_insert_with(|| glow::Dither::new(out.w as usize, out.h as usize));
+            let mut field = glow::sample(glow, out.w as usize, out.h as usize, FIELD_CELL, top, t.pal.bg, fade);
+            if rise > 0 {
+                field.rise(rise, t.pal.bg);
+            }
+            if self.dither.as_ref().is_none_or(|d| !d.matches(out.w as usize, out.h as usize, rise)) {
+                self.dither = Some(glow::Dither::rising(out.w as usize, out.h as usize, rise));
+            }
+            let dither = self.dither.as_mut().expect("dither initialized above");
             glow::paint(out, &field, fade, &glow::Layer { canvas: &frame.canvas, runs: &art.runs, offset: offset as isize }, dither);
             press_row(out);
             let range = m.dp(ABOUT_LOGO_DP) - widgets::bar_bottom(t);
@@ -5206,7 +5374,7 @@ impl App {
         // Where the page in front stands, in screen widths from the left
         // edge.
         let along = if turn.back { 1.0 + x / 1000.0 } else { x / 1000.0 };
-        let w = self.w as f32;
+        let w = self.pane_w() as f32;
         Some(((along * w).round() as i32, (BEHIND_SHIFT * w * (1.0 - along)).round() as i32, BEHIND_DIM * (1.0 - along)))
     }
 
@@ -5346,6 +5514,9 @@ impl App {
 
     /// Open `screen` over the page shown, sliding in over it.
     fn open(&mut self, screen: Screen) {
+        if self.split_active() {
+            self.split.as_mut().expect("split active").key_pane = Pane::Detail;
+        }
         self.leave(false);
         // The root page starts on the slot the phone runs from, with a key
         // of its own, until the user chooses otherwise.
@@ -5358,6 +5529,23 @@ impl App {
         self.refresh();
     }
 
+    /// Snapshot the page as it last showed into a [`Turn`] ready to slide.
+    fn snapshot_turn(&mut self, back: bool) -> Option<Turn> {
+        let view = self.shown.take()?;
+        let w = self.pane_w();
+        let mut left = self.backdrop.take().filter(|c| c.w == w && c.h == self.h).unwrap_or_else(|| Canvas::new(w, self.h));
+        // The `<` comes up with the finger, before its page goes.
+        let view = View { pressing: None, ..view };
+        let t = self.theme();
+        self.paint_page(&mut left, &t, None, &view);
+        // A page left within the first frames of sliding in, before it was
+        // drawn across, shows its colour where it was not drawn yet.
+        if let Some(fr) = self.frame.as_ref().filter(|_| self.cols < w) {
+            left.fill_rect(self.cols as f32, 0.0, (w - self.cols) as f32, self.h as f32, fr.bg);
+        }
+        Some(Turn { back, left, spring: None })
+    }
+
     /// The page shown gives way to another, opened over it or, `back`, gone
     /// back to under it: draw it as it last showed, to slide away. Changes
     /// made before the slide's first frame keep the page that showed; a
@@ -5368,18 +5556,8 @@ impl App {
             return;
         }
         self.end_turn();
-        let Some(view) = self.shown.take() else { return };
-        let mut left = self.backdrop.take().unwrap_or_else(|| Canvas::new(self.w, self.h));
-        // The `<` comes up with the finger, before its page goes.
-        let view = View { pressing: None, ..view };
-        let t = self.theme();
-        self.paint_page(&mut left, &t, None, &view);
-        // A page left within the first frames of sliding in, before it was
-        // drawn across, shows its colour where it was not drawn yet.
-        if let Some(fr) = self.frame.as_ref().filter(|_| self.cols < self.w) {
-            left.fill_rect(self.cols as f32, 0.0, (self.w - self.cols) as f32, self.h as f32, fr.bg);
-        }
-        self.turn = Some(Turn { back, left, spring: None });
+        let Some(turn) = self.snapshot_turn(back) else { return };
+        self.turn = Some(turn);
         self.dirty = true;
     }
 
@@ -5413,21 +5591,12 @@ impl App {
         self.dirty = true;
     }
 
-    /// Go back a page. Leaving the installing page stops what can be
-    /// stopped; while a package is being read or written, the page stays.
-    /// In the file manager, back climbs a folder until it reaches the root,
-    /// and in a place, until it reaches the place's top.
-    fn back(&mut self, now: u64) -> Vec<Effect> {
-        let (_l, mut fx) = (self.state.lang, Vec::new());
-        if self.stack.len() <= 1 {
-            return fx;
-        }
-        let morph = self.screen() == Screen::Search && self.stack[self.stack.len() - 2].0 == Screen::Home;
-        if morph {
-            self.start_morph(false, now);
-        }
-        let left = self.screen();
-        match left {
+    /// Check whether `screen` can be left and clear its transient state.
+    /// When `climb` is true, in-page sub-navigation (`Files`, `Choose`,
+    /// `WlanAdd`) steps up one level instead of leaving; returns `false` when
+    /// leaving is blocked or handled in place.
+    fn try_leave(&mut self, screen: Screen, climb: bool, now: u64, fx: &mut Vec<Effect>) -> bool {
+        match screen {
             Screen::Mount => self.state.mount_failure = None,
             // A slot picked and not switched to is put down.
             Screen::Slot => self.state.next_slot = None,
@@ -5436,21 +5605,23 @@ impl App {
             Screen::Systems => {
                 if self.state.systems_work.is_some() {
                     self.say(S_WRITING_WAIT_FOR_IT_TO_FINISH, now);
-                    return fx;
+                    return false;
                 }
                 self.state.system_pick = None;
                 self.state.asking_delete = false;
             }
             Screen::Files => {
-                if let Some(up) = self.state.files.up() {
-                    return vec![Effect::ReadDir(up)];
+                if climb && let Some(up) = self.state.files.up() {
+                    fx.push(Effect::ReadDir(up));
+                    return false;
                 }
                 // Leaving the file manager puts a picked entry down.
                 self.state.clip = None;
             }
             Screen::Choose(place) => {
-                if let Some(up) = self.state.folder(Screen::Choose(place)).up() {
-                    return vec![Effect::ReadPlace(place, up)];
+                if climb && let Some(up) = self.state.folder(Screen::Choose(place)).up() {
+                    fx.push(Effect::ReadPlace(place, up));
+                    return false;
                 }
                 self.state.choose_package = false;
             }
@@ -5473,7 +5644,7 @@ impl App {
                 if changed && self.unsaved_warned.is_none_or(|at| now >= at + TOAST_MS) {
                     self.unsaved_warned = Some(now);
                     self.say(S_CHANGES_ARENT_SAVED_GO_BACK_AGAIN_TO_DISCARD_THEM, now);
-                    return fx;
+                    return false;
                 }
                 self.state.editor = None;
                 self.unsaved_warned = None;
@@ -5488,10 +5659,10 @@ impl App {
             Screen::WlanNetwork => self.state.details = None,
             // A list open over the page closes first.
             Screen::WlanAdd => {
-                if let Some(a) = self.state.adding.as_mut().filter(|a| a.choosing) {
+                if climb && let Some(a) = self.state.adding.as_mut().filter(|a| a.choosing) {
                     a.choosing = false;
                     self.refresh();
-                    return fx;
+                    return false;
                 }
                 self.state.adding = None;
                 self.state.password.clear();
@@ -5499,26 +5670,24 @@ impl App {
             Screen::FileJob => {
                 if self.state.job.as_ref().is_some_and(|j| j.outcome.is_none()) {
                     self.say(WAIT_OR_STOP, now);
-                    return fx;
+                    return false;
                 }
                 self.state.job = None;
             }
             Screen::Relabel => {
                 if self.state.relabel.as_ref().is_some_and(|j| j.outcome.is_none()) {
                     self.say(WAIT_OR_STOP, now);
-                    return fx;
+                    return false;
                 }
                 self.state.relabel = None;
             }
-            // A run writes boot partitions one at a time, and nothing stops
-            // it halfway: the page cannot be left until it ends.
             // Work on a partition cannot be stopped halfway. Done, the
             // partition may hold another filesystem, and what is to be done
             // to it is chosen afresh.
             Screen::PartWork => {
                 if self.state.part_work.as_ref().is_some_and(|w| w.outcome.is_none()) {
                     self.say(S_WAIT_FOR_IT_TO_FINISH_BEFORE_GOING_BACK, now);
-                    return fx;
+                    return false;
                 }
                 self.state.part_work = None;
                 self.state.fs_action = FsAction::Repair;
@@ -5532,11 +5701,11 @@ impl App {
             Screen::SkywardUpdate => match self.state.skyward_job.as_ref().filter(|j| j.outcome.is_none()).map(|j| j.stage) {
                 Some(Some(SkywardStage::Write { .. })) => {
                     self.say(S_WRITING_WAIT_FOR_IT_TO_FINISH, now);
-                    return fx;
+                    return false;
                 }
                 Some(_) => {
                     self.say(WAIT_OR_STOP, now);
-                    return fx;
+                    return false;
                 }
                 None => {}
             },
@@ -5547,13 +5716,13 @@ impl App {
                     let writing = job.restore && job.at.is_some_and(|a| !a.checking);
                     let said = if writing { S_RESTORING_WAIT_FOR_IT_TO_FINISH } else { WAIT_OR_STOP };
                     self.say(said, now);
-                    return fx;
+                    return false;
                 }
                 self.state.backup_job = None;
             }
             _ => {}
         }
-        if self.screen() == Screen::Installing {
+        if screen == Screen::Installing {
             match self.state.install {
                 // Checking a signature only reads the package, and stops
                 // when the page is left.
@@ -5563,27 +5732,27 @@ impl App {
                 }
                 Install::Checking { .. } => {
                     self.say(S_READING_THE_FILE_TRY_AGAIN_SHORTLY, now);
-                    return fx;
+                    return false;
                 }
                 Install::Updating { .. } | Install::Scripting { .. } => {
                     self.say(S_INSTALLING_WAIT_FOR_IT_TO_FINISH, now);
-                    return fx;
+                    return false;
                 }
                 Install::Flashing { .. } => {
                     self.say(S_FLASHING_WAIT_FOR_IT_TO_FINISH, now);
-                    return fx;
+                    return false;
                 }
                 Install::Systeming { .. } => {
                     self.say(S_INSTALLING_WAIT_FOR_IT_TO_FINISH, now);
-                    return fx;
+                    return false;
                 }
                 Install::Opening => {
                     self.say(DATA_OPENING, now);
-                    return fx;
+                    return false;
                 }
                 Install::Wiping => {
                     self.say(S_WIPING_WAIT_FOR_IT_TO_FINISH, now);
-                    return fx;
+                    return false;
                 }
                 Install::Starting
                 | Install::Locked(_)
@@ -5605,6 +5774,42 @@ impl App {
                 Install::Idle | Install::Ending => {}
             }
         }
+        true
+    }
+
+    /// Go back a page. Leaving the installing page stops what can be
+    /// stopped; while a package is being read or written, the page stays.
+    /// In the file manager, back climbs a folder until it reaches the root,
+    /// and in a place, until it reaches the place's top.
+    fn back(&mut self, now: u64) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        if self.split_active() && self.stack.len() <= 2 {
+            if self.screen() == Screen::Search {
+                let prev = self.split.as_mut().and_then(|sp| sp.before_search.take()).unwrap_or(Screen::About);
+                *self.top_mut() = (prev, 0.0, Focus::Unset);
+                if let Some(sp) = &mut self.split {
+                    sp.key_pane = Pane::Sidebar;
+                }
+                self.settle_page();
+                self.refresh();
+                fx.extend(self.arrive_at(prev));
+            } else if self.keys && self.focus_pane() == Pane::Detail {
+                self.split.as_mut().expect("split active").key_pane = Pane::Sidebar;
+                self.dirty = true;
+            }
+            return fx;
+        }
+        if self.stack.len() <= 1 {
+            return fx;
+        }
+        let morph = !self.split_active() && self.screen() == Screen::Search && self.stack[self.stack.len() - 2].0 == Screen::Home;
+        if morph {
+            self.start_morph(false, now);
+        }
+        let left = self.screen();
+        if !self.try_leave(left, true, now, &mut fx) {
+            return fx;
+        }
         if !morph {
             self.leave(true);
         }
@@ -5618,8 +5823,6 @@ impl App {
         // changed what it holds.
         match self.screen() {
             Screen::Restore => fx.push(self.find_backups()),
-            // Coming back to APatch looks at the phone again: a run may have
-            // patched a slot, and the key it made is the one to go on with.
             Screen::Filesystem | Screen::Filesystems if left == Screen::PartWork => fx.push(Effect::ReadFilesystems),
             _ => {}
         }
@@ -5776,7 +5979,7 @@ impl App {
         let _l = self.state.lang;
         match action {
             Action::Open(s) => {
-                if s == Screen::Search && self.screen() == Screen::Home {
+                if s == Screen::Search && self.screen() == Screen::Home && !self.split_active() {
                     // The bar moves up from where it stands unfolded: a
                     // page easing there for the keys gets there at once.
                     if let Some((rest, _)) = self.seek.take() {
@@ -5791,14 +5994,22 @@ impl App {
             }
             Action::OpenData => return self.open_data(),
             Action::Skip => {
-                self.leave(true);
-                if self.stack.len() > 1 {
+                if self.stack.len() > self.min_stack() {
+                    self.leave(true);
                     self.stack.pop();
+                    self.settle_page();
+                    self.refresh();
+                } else if self.split_active() {
+                    self.leave(true);
+                    *self.top_mut() = (Screen::About, 0.0, Focus::Unset);
+                    self.settle_page();
+                    self.refresh();
                 } else {
-                    *self.top_mut() = (Screen::Home, 0.0, Focus::Unset);
+                    if self.split.is_none() {
+                        self.leave(true);
+                    }
+                    self.go_home();
                 }
-                self.settle_page();
-                self.refresh();
             }
             Action::Back | Action::CloseSearch => return self.back(now),
             Action::Theme { dark } => {
@@ -5955,9 +6166,7 @@ impl App {
             Action::RebootTo(target) => return vec![Effect::Reboot(target)],
             Action::EnterRecovery => return vec![Effect::EnterRecovery],
             Action::Dismiss => {
-                self.stack = vec![(Screen::Home, 0.0, Focus::Unset)];
-                self.settle_page();
-                self.refresh();
+                self.go_home();
                 return vec![Effect::Dismiss];
             }
             Action::PickEntry(op) => {
@@ -6823,7 +7032,7 @@ impl App {
         Vec::new()
     }
 
-    pub fn touch(&mut self, ev: Touch, f: &Fonts, now: u64) -> Vec<Effect> {
+    pub fn touch(&mut self, mut ev: Touch, f: &Fonts, now: u64) -> Vec<Effect> {
         // A finger on the dark panel lights nothing, as on the phone's own
         // system, where the power key lights it.
         if !self.display_on {
@@ -6857,6 +7066,35 @@ impl App {
             self.end_turn();
         }
         self.stir(now);
+        let split = self.split_active();
+        let sidebar_w = if split {
+            let sp = self.split.as_mut().expect("split active");
+            let sw = sp.sidebar_w as f32;
+            if !matches!(self.drag, Drag::Edge { .. }) {
+                match ev {
+                    Touch::Down(x, y) if x < sw => {
+                        sp.touch_sidebar = true;
+                        sp.key_pane = Pane::Sidebar;
+                        return self.touch_sidebar(Touch::Down(x, y), now);
+                    }
+                    Touch::Down(x, y) => {
+                        sp.touch_sidebar = false;
+                        sp.key_pane = Pane::Detail;
+                        ev = Touch::Down(x - sw, y);
+                    }
+                    Touch::Move(x, y) if sp.touch_sidebar => return self.touch_sidebar(Touch::Move(x, y), now),
+                    Touch::Move(x, y) => ev = Touch::Move(x - sw, y),
+                    Touch::Up if sp.touch_sidebar => {
+                        sp.touch_sidebar = false;
+                        return self.touch_sidebar(Touch::Up, now);
+                    }
+                    Touch::Up => {}
+                }
+            }
+            sw
+        } else {
+            0.0
+        };
         let t = self.theme();
         let m = t.m;
         let (slop, edge) = (m.dp(8.0), m.dp(20.0));
@@ -6867,7 +7105,7 @@ impl App {
             Touch::Down(x, y) => {
                 self.tracker.clear();
                 self.tracker.add(now, y);
-                let side = if x < edge {
+                let side = if !split && x < edge {
                     Some(true)
                 } else if x > m.w as f32 - edge {
                     Some(false)
@@ -6876,7 +7114,7 @@ impl App {
                 };
                 // The first page has nothing to go back to: its edges are
                 // like the rest of it.
-                let at_edge = side.filter(|_| self.stack.len() > 1);
+                let at_edge = side.filter(|_| self.can_edge_back());
                 // A swipe in from an edge goes back over whatever the page is
                 // doing: a finger landing there leaves a gliding or springing
                 // page alone until it drags the page, and presses nothing.
@@ -6962,7 +7200,7 @@ impl App {
                     self.drag = match at_edge {
                         Some(from_left) if dx.abs() > slop && dx.abs() > dy.abs() => {
                             self.dirty = true;
-                            Drag::Edge { start: x0, from_left, armed: false, x, cy: y0 - m.dp(CUE_LIFT_DP) }
+                            Drag::Edge { start: x0 + sidebar_w, from_left, armed: false, x: x + sidebar_w, cy: y0 - m.dp(CUE_LIFT_DP) }
                         }
                         _ if dy.abs() > slop => {
                             let history = self.frame.as_ref().and_then(|fr| fr.scrollback).filter(|(r, _)| r.contains(x0, y0 + scroll));
@@ -7124,14 +7362,9 @@ impl App {
     /// The finger left the row it held, scrolling the page or swiping: a
     /// row not darkening yet never does, and one darkening fades back.
     fn let_row_go(&mut self, now: u64) {
-        let Some(p) = self.row_press else { return };
-        if now < p.rise {
-            self.row_press = None;
-            self.row_art = None;
-        } else if p.fall.is_none() {
-            self.row_press = Some(RowPress { fall: Some(now), ..p });
+        if scroll::let_row_go(&mut self.row_press, &mut self.row_art, now) {
+            self.dirty = true;
         }
-        self.dirty = true;
     }
 
     /// No touchscreen answers: the keys work the pages, their light shown
@@ -7151,6 +7384,9 @@ impl App {
     pub fn key(&mut self, key: Key, now: u64) -> Vec<Effect> {
         // Any button stops a gliding page, and brings a sliding one to rest.
         self.fling = None;
+        if let Some(sp) = &mut self.split {
+            sp.fling = None;
+        }
         self.end_turn();
         if let Some((first, at)) = self.chord
             && matches!((first, key), (Key::Power, Key::VolumeDown) | (Key::VolumeDown, Key::Power)) && now < at + CHORD_MS {
@@ -7228,19 +7464,20 @@ impl App {
             }
             // A press before the page it lands on is drawn is lost, rather
             // than taken for one on nothing.
-            Key::Power if self.keys && self.frame.is_none() => {
+            Key::Power if self.keys && self.pane_frame(self.focus_pane()).is_none() => {
                 self.button = Some((key, Press::Spent));
                 Vec::new()
             }
             Key::Power => {
                 self.dirty = true;
-                match self.keys.then(|| self.lit()).flatten() {
+                let pane = self.focus_pane();
+                match self.keys.then(|| self.lit_on(pane)).flatten() {
                     // Held on a swipe-to-confirm control, the key slides
                     // its knob along as a finger would.
                     Some(Spot { stop: Stop::Hit(Action::Confirm(which)), rect, .. }) => {
                         self.button = Some((key, Press::Slide { which, track: rect, at }))
                     }
-                    Some(spot) => self.button = Some((key, Press::Power { spot, at })),
+                    Some(spot) => self.button = Some((key, Press::Power { pane, spot, at })),
                     // Turning the screen off, the key ticks the motor.
                     None => {
                         self.button = Some((key, Press::Spent));
@@ -7269,7 +7506,7 @@ impl App {
         self.button = None;
         self.dirty = true;
         match press {
-            Press::Power { spot, .. } => fx.extend(self.work(spot, now)),
+            Press::Power { pane, spot, .. } => fx.extend(self.work(pane, spot, now)),
             Press::Slide { which, track, .. } => {
                 let done = self.state.confirm > SLID;
                 self.let_knob_go(which, track);
@@ -7442,11 +7679,21 @@ impl App {
         fx
     }
 
-    /// Work the control the keys are on, as touching it does. The
+    /// Work the control the keys are on in `pane`, as touching it does. The
     /// brightness slider takes the volume keys until the power key lets it
     /// go, and a pattern's dots are joined one press at a time, a second
     /// press on the last one joined ending the pattern.
-    fn work(&mut self, spot: Spot, now: u64) -> Vec<Effect> {
+    fn work(&mut self, pane: Pane, spot: Spot, now: u64) -> Vec<Effect> {
+        if pane == Pane::Sidebar {
+            if let Stop::Hit(Action::Open(target)) = spot.stop {
+                let fx = self.open_from_sidebar(target, now);
+                if self.screen() == target {
+                    self.set_focus_pane(Pane::Detail);
+                }
+                return fx;
+            }
+            return Vec::new();
+        }
         let _l = self.state.lang;
         match spot.stop {
             Stop::Back => self.act(Action::Back, now),
@@ -7489,16 +7736,211 @@ impl App {
         self.unlock(drawn.iter().map(|i| (b'1' + *i as u8) as char).collect())
     }
 
+    /// Which pane currently receives hardware-key navigation.
+    fn focus_pane(&self) -> Pane {
+        match &self.split {
+            Some(sp) if self.split_active() => sp.key_pane,
+            _ => Pane::Detail,
+        }
+    }
+
+    fn pane_frame(&self, pane: Pane) -> Option<&Frame> {
+        match pane {
+            Pane::Sidebar => self.split.as_ref().and_then(|sp| sp.frame.as_ref()),
+            Pane::Detail => self.frame.as_ref(),
+        }
+    }
+
+    fn pane_theme(&self, pane: Pane) -> Theme {
+        match pane {
+            Pane::Sidebar => self.sidebar_theme(),
+            Pane::Detail => self.theme(),
+        }
+    }
+
+    fn pane_max_scroll(&self, pane: Pane) -> f32 {
+        match pane {
+            Pane::Sidebar => self.split.as_ref().map_or(0.0, |sp| sp.max_scroll(self.h)),
+            Pane::Detail => self.max_scroll(),
+        }
+    }
+
+    fn pane_resting(&self, pane: Pane) -> f32 {
+        match pane {
+            Pane::Sidebar => self.split.as_ref().map_or(0.0, |sp| sp.resting()),
+            Pane::Detail => self.resting(),
+        }
+    }
+
+    fn pane_seek_to(&mut self, pane: Pane, target: f32, now: u64) {
+        match pane {
+            Pane::Sidebar => {
+                if let Some(sp) = &mut self.split
+                    && sp.seek_to(target, now)
+                {
+                    self.dirty = true;
+                }
+            }
+            Pane::Detail => self.seek_to(target, now),
+        }
+    }
+
+    fn pane_focus(&self, pane: Pane) -> Focus {
+        match pane {
+            Pane::Sidebar => self.stack[0].2,
+            Pane::Detail => self.top().2,
+        }
+    }
+
+    fn pane_focus_mut(&mut self, pane: Pane) -> &mut Focus {
+        match pane {
+            Pane::Sidebar => &mut self.stack[0].2,
+            Pane::Detail => &mut self.top_mut().2,
+        }
+    }
+
+    fn set_focus_pane(&mut self, pane: Pane) {
+        if let Some(sp) = &mut self.split {
+            sp.key_pane = pane;
+        }
+    }
+
+    fn cached_spots(&self, pane: Pane) -> Option<&[Spot]> {
+        match pane {
+            Pane::Sidebar => self.split.as_ref().and_then(|sp| sp.spots.as_deref()),
+            Pane::Detail => self.spots.as_deref(),
+        }
+    }
+
+    fn pane_spots(&mut self, pane: Pane) -> Option<&[Spot]> {
+        let t = self.pane_theme(pane);
+        let (frame, spots) = match pane {
+            Pane::Sidebar => {
+                let sp = self.split.as_mut()?;
+                (sp.frame.as_ref()?, &mut sp.spots)
+            }
+            Pane::Detail => (self.frame.as_ref()?, &mut self.spots),
+        };
+        if spots.is_none() {
+            *spots = Some(focus::spots(&t, frame));
+        }
+        spots.as_deref()
+    }
+
+    /// The control the keys are on in `pane`, once drawn: the one they were
+    /// on, found again, or the first in view when they have not been
+    /// anywhere on `pane` yet or theirs has gone from it.
+    fn lit_on(&mut self, pane: Pane) -> Option<Spot> {
+        let scroll = self.pane_resting(pane);
+        self.pane_spots(pane)?;
+        let spots = self.cached_spots(pane).expect("made above");
+        let found = match self.pane_focus(pane) {
+            Focus::Off => return None,
+            Focus::On(at) => focus::find(spots, &at),
+            Focus::Unset => None,
+        };
+        let spot = spots[found.or_else(|| self.first_in_view_on(pane, spots, scroll))?];
+        *self.pane_focus_mut(pane) = Focus::On(spot);
+        Some(spot)
+    }
+
+    /// The first of `pane`'s own controls in view at `scroll`, or else
+    /// the bottom strip's first, or else the `<` or the top strip's first.
+    fn first_in_view_on(&self, pane: Pane, spots: &[Spot], scroll: f32) -> Option<usize> {
+        let band = self.band_on(pane, scroll);
+        let k = spots.iter().position(|s| s.group == Group::Page && self.place_on(pane, s, scroll).is_some_and(|r| within(r, band)));
+        k.or_else(|| spots.iter().position(|s| s.group == Group::Dock))
+            .or_else(|| spots.iter().position(|s| matches!(s.group, Group::Fixed | Group::Strip)))
+    }
+
+    /// Where on screen `s` in `pane` is with `pane` `offset` pixels down;
+    /// nowhere for a search bar folded away.
+    fn place_on(&self, pane: Pane, s: &Spot, offset: f32) -> Option<Rect> {
+        let fr = self.pane_frame(pane).expect("a control is placed on the pane drawn");
+        let dy = match s.group {
+            Group::Fixed => 0.0,
+            Group::Strip => pinned_top(&self.pane_theme(pane), fr.pinned.as_ref().expect("the strip holds its controls"), offset),
+            Group::Page => return fr.shown(s.rect, offset),
+            Group::Dock => self.h as f32 - fr.dock.as_ref().expect("the dock holds its controls").canvas.h as f32,
+        };
+        Some(Rect { y: s.rect.y + dy, ..s.rect })
+    }
+
+    /// The band of the screen `pane`'s own controls show in with `pane` at
+    /// `scroll`: under the bar, or under the strip held there, down to the
+    /// strip held at the bottom.
+    fn band_on(&self, pane: Pane, scroll: f32) -> (f32, f32) {
+        let t = self.pane_theme(pane);
+        let fr = self.pane_frame(pane).expect("the band is the pane drawn's");
+        let top = match &fr.pinned {
+            Some(p) => pinned_top(&t, p, scroll) + p.canvas.h as f32,
+            None => widgets::bar_bottom(&t),
+        };
+        (top, self.h as f32 - fr.dock.as_ref().map_or(0.0, |d| d.canvas.h as f32))
+    }
+
+    /// Whether `s` in `pane` shows, in part at least, at `scroll`.
+    fn shows_on(&self, pane: Pane, s: &Spot, scroll: f32) -> bool {
+        s.group != Group::Page || self.place_on(pane, s, scroll).is_some_and(|r| within(r, self.band_on(pane, scroll)))
+    }
+
+    /// How far down to scroll `pane` from `scroll` to show `s` whole, a
+    /// margin clear of the band's edges, or as much of it from its top as
+    /// fits. A search bar under the large title shows only unfolded, at
+    /// the page's top, and a page scrolled down to show any other control
+    /// goes on to fold the bar away whole.
+    fn reveal_on(&self, pane: Pane, s: &Spot, scroll: f32) -> f32 {
+        let fr = self.pane_frame(pane).expect("a control is revealed on the pane drawn");
+        let fold = fr.fold.filter(|_| s.group == Group::Page);
+        if fold.is_some_and(|f| f.bar == s.rect) {
+            return 0.0;
+        }
+        let margin = self.pane_theme(pane).m.margin;
+        let (top, bottom) = self.band_on(pane, scroll);
+        let (top, bottom) = (top + margin, bottom - margin);
+        let r = self.place_on(pane, s, scroll).expect("only a search bar folded away has no place");
+        let d = if r.y < top {
+            r.y - top
+        } else if r.y + r.h > bottom {
+            (r.y + r.h - bottom).min(r.y - top)
+        } else {
+            0.0
+        };
+        let target = scroll + d;
+        let target = fold.map_or(target, |f| if target > 0.0 && target < f.span { f.span } else { target });
+        target.clamp(0.0, self.pane_max_scroll(pane))
+    }
+
+    /// The light on the control the keys are on while they work `pane`:
+    /// the part of the screen its control is drawn in, where the light
+    /// falls with the pane `offset` pixels down, how round it is, and its
+    /// tint, stronger while the power key is held down on it.
+    fn light_on(&mut self, pane: Pane, offset: f32) -> Option<(Group, Rect, f32, Rgba)> {
+        if !self.keys || self.focus_pane() != pane {
+            return None;
+        }
+        let spot = self.lit_on(pane)?;
+        let t = self.pane_theme(pane);
+        let keypad = pane == Pane::Detail
+            && self.screen() == Screen::Decrypt
+            && matches!(self.state.data, Data::Locked { keys: Keys::Digits, .. });
+        let (r, radius) = focus::lit(&t, spot.stop, self.place_on(pane, &spot, offset)?, keypad);
+        let held = matches!(self.button, Some((_, Press::Power { .. } | Press::Slide { .. })));
+        let alpha = if held || self.adjusting { LIGHT_HELD_ALPHA } else { LIGHT_ALPHA };
+        Some((spot.group, r, radius, t.pal.accent.with_alpha(alpha)))
+    }
+
     /// A volume key: the first lights the control the keys were last on
     /// if it shows, or else the first in view; each after moves the light
     /// down the page or up it, or moves a slider that takes the keys, the
     /// strength slider tapping the motor as strongly as it was moved to.
     fn volume(&mut self, down: bool, now: u64) -> Vec<Effect> {
-        if self.frame.is_none() {
+        let pane = self.focus_pane();
+        if self.pane_frame(pane).is_none() {
             return Vec::new();
         }
         if self.adjusting {
-            if let Some(Spot { stop: Stop::Hit(Action::Slider(which)), rect, .. }) = self.lit() {
+            if let Some(Spot { stop: Stop::Hit(Action::Slider(which)), rect, .. }) = self.lit_on(Pane::Detail) {
                 let level = self.level(which) + if down { -SLIDER_STEP } else { SLIDER_STEP };
                 self.set_level(&self.theme(), which, rect, level);
                 if which == Slider::Vibration && self.state.vibrate {
@@ -7508,40 +7950,52 @@ impl App {
             return Vec::new();
         }
         if self.keys {
-            self.step(down, now);
+            self.step(pane, down, now);
             return Vec::new();
         }
         self.keys = true;
         self.dirty = true;
-        let scroll = self.resting();
-        let shows = self.lit().is_some_and(|spot| self.shows(&spot, scroll));
+        let scroll = self.pane_resting(pane);
+        let shows = self.lit_on(pane).is_some_and(|spot| self.shows_on(pane, &spot, scroll));
         if !shows {
-            self.top_mut().2 = Focus::Unset;
-            self.lit();
+            *self.pane_focus_mut(pane) = Focus::Unset;
+            if self.lit_on(pane).is_none()
+                && self.split_active()
+                && self.stack.len() == 2
+                && pane == Pane::Detail
+                && self.pane_spots(Pane::Detail).is_some_and(<[Spot]>::is_empty)
+            {
+                self.set_focus_pane(Pane::Sidebar);
+                self.lit_on(Pane::Sidebar);
+            }
         }
         Vec::new()
     }
 
-    /// Move the light to the next control down the page, or up it. A
-    /// control far off is scrolled to half a screen at a time, the light
-    /// staying on its control while that shows; past the last control the
-    /// light goes round to the first, and past the first to the last.
-    fn step(&mut self, down: bool, now: u64) {
-        let scroll = self.resting();
-        let current = self.lit();
-        if self.spots().is_none() {
+    /// Move the light to the next control down `pane`, or up it. A control
+    /// far off is scrolled to half a screen at a time, the light staying
+    /// on its control while that shows; past the last control the light
+    /// crosses to the sibling pane at root split level or goes round to the
+    /// first, and past the first to the last.
+    fn step(&mut self, pane: Pane, down: bool, now: u64) {
+        let scroll = self.pane_resting(pane);
+        let current = self.lit_on(pane);
+        if self.pane_spots(pane).is_none() {
             return;
         }
-        let spots = self.spots.clone().expect("made above");
+        let spots = self.cached_spots(pane).expect("made above").to_vec();
         let cur = current.and_then(|c| focus::find(&spots, &c));
-        let (top, bottom) = self.band(scroll);
-        let (max, n) = (self.max_scroll(), spots.len());
+        let (top, bottom) = self.band_on(pane, scroll);
+        let (max, n) = (self.pane_max_scroll(pane), spots.len());
         let page = |k: usize| spots[k].group == Group::Page;
         let held = |k: usize| matches!(spots[k].group, Group::Fixed | Group::Strip);
         let docked = |k: usize| spots[k].group == Group::Dock;
         // The page's own controls not wholly above the band, or below it.
-        let from_top = |k: usize| page(k) && self.place(&spots[k], scroll).is_some_and(|r| r.y + r.h > top);
-        let from_bottom = |k: usize| page(k) && self.place(&spots[k], scroll).is_some_and(|r| r.y < bottom);
+        let from_top = |k: usize| page(k) && self.place_on(pane, &spots[k], scroll).is_some_and(|r| r.y + r.h > top);
+        let from_bottom = |k: usize| page(k) && self.place_on(pane, &spots[k], scroll).is_some_and(|r| r.y < bottom);
+        // A page padded only for its search bar's fold holds no unseen content
+        // past its last control, so stepping past it wraps or crosses at once.
+        let fold_only = self.pane_frame(pane).and_then(|fr| fr.fold).is_some_and(|f| max <= f.span.ceil());
         enum To {
             Spot(usize),
             Scroll,
@@ -7551,7 +8005,7 @@ impl App {
             // Past the page's own: the rest of the page, then the bottom
             // strip, then round.
             let past = || {
-                if scroll < max {
+                if scroll < max && !fold_only {
                     To::Scroll
                 } else {
                     (0..n).find(|&k| docked(k)).map_or(To::Round, To::Spot)
@@ -7584,143 +8038,90 @@ impl App {
             To::Spot(k) => {
                 let s = spots[k];
                 if s.group == Group::Page {
-                    let target = self.reveal(&s, scroll);
+                    let target = self.reveal_on(pane, &s, scroll);
                     if (target - scroll).abs() > (bottom - top) / 2.0 {
-                        return self.scroll_on(down, &spots, cur, now);
+                        return self.scroll_on(pane, down, &spots, cur, now);
                     }
-                    self.seek_to(target, now);
+                    self.pane_seek_to(pane, target, now);
                 }
-                self.top_mut().2 = Focus::On(s);
+                *self.pane_focus_mut(pane) = Focus::On(s);
             }
-            To::Scroll => return self.scroll_on(down, &spots, cur, now),
-            To::Round if n == 0 => return,
-            // Going round, the page goes to its top or its end, as far as
-            // its control there shows.
+            To::Scroll => return self.scroll_on(pane, down, &spots, cur, now),
             To::Round => {
-                let s = spots[if down { 0 } else { n - 1 }];
-                let end = if down { 0.0 } else { max };
-                let target = if self.shows(&s, end) { end } else { self.reveal(&s, end) };
-                self.seek_to(target, now);
-                self.top_mut().2 = Focus::On(s);
+                let sibling = match pane {
+                    Pane::Sidebar => Pane::Detail,
+                    Pane::Detail => Pane::Sidebar,
+                };
+                let crossed = self.split_active() && self.stack.len() == 2 && self.pane_spots(sibling).is_some_and(|sp| !sp.is_empty());
+                let (next_pane, next_spots) = if crossed {
+                    let sp = self.cached_spots(sibling).expect("checked above").to_vec();
+                    self.set_focus_pane(sibling);
+                    (sibling, sp)
+                } else {
+                    if n == 0 {
+                        return;
+                    }
+                    (pane, spots)
+                };
+                // Going round or crossing panes, go to the top or end, as far as
+                // its control there shows.
+                let s = next_spots[if down { 0 } else { next_spots.len() - 1 }];
+                let end = if down { 0.0 } else { self.pane_max_scroll(next_pane) };
+                let target = if self.shows_on(next_pane, &s, end) { end } else { self.reveal_on(next_pane, &s, end) };
+                self.pane_seek_to(next_pane, target, now);
+                *self.pane_focus_mut(next_pane) = Focus::On(s);
             }
         }
         self.dirty = true;
     }
 
-    /// Scroll the page half a screen down or up for the keys. The light
-    /// stays on its control while that shows, and goes to the first in view
-    /// the way the page went when it does not.
-    fn scroll_on(&mut self, down: bool, spots: &[Spot], cur: Option<usize>, now: u64) {
-        let scroll = self.resting();
-        let (top, bottom) = self.band(scroll);
+    /// Scroll `pane` half a screen down or up for the keys. The light stays
+    /// on its control while that shows, and goes to the first in view the
+    /// way the pane went when it does not.
+    fn scroll_on(&mut self, pane: Pane, down: bool, spots: &[Spot], cur: Option<usize>, now: u64) {
+        let scroll = self.pane_resting(pane);
+        let (top, bottom) = self.band_on(pane, scroll);
         let half = (bottom - top) / 2.0;
-        let target = if down { (scroll + half).min(self.max_scroll()) } else { (scroll - half).max(0.0) };
+        let max = self.pane_max_scroll(pane);
+        let target = if down { (scroll + half).min(max) } else { (scroll - half).max(0.0) };
         // A page coming to rest with its search bar part folded folds it
         // whole or not at all, as one let go there does.
-        let target = self.frame.as_ref().map_or(target, |fr| fr.settle(target));
-        self.seek_to(target, now);
-        if cur.is_some_and(|i| self.shows(&spots[i], target)) {
+        let target = self.pane_frame(pane).map_or(target, |fr| fr.settle(target).min(max));
+        self.pane_seek_to(pane, target, now);
+        if cur.is_some_and(|i| self.shows_on(pane, &spots[i], target)) {
             return;
         }
-        let band = self.band(target);
-        let in_view = |k: &usize| spots[*k].group == Group::Page && self.place(&spots[*k], target).is_some_and(|r| within(r, band));
+        let band = self.band_on(pane, target);
+        let in_view = |k: &usize| spots[*k].group == Group::Page && self.place_on(pane, &spots[*k], target).is_some_and(|r| within(r, band));
         let next = if down { (0..spots.len()).find(in_view) } else { (0..spots.len()).rev().find(in_view) };
-        self.top_mut().2 = next.map_or(Focus::Off, |k| Focus::On(spots[k]));
+        *self.pane_focus_mut(pane) = next.map_or(Focus::Off, |k| Focus::On(spots[k]));
     }
 
     /// The page's controls in the order the keys go through them, once the
     /// page is drawn.
+    #[cfg(test)]
     fn spots(&mut self) -> Option<&[Spot]> {
-        if self.spots.is_none() {
-            let t = self.theme();
-            self.spots = Some(focus::spots(&t, self.frame.as_ref()?));
-        }
-        self.spots.as_deref()
+        self.pane_spots(Pane::Detail)
     }
 
-    /// The control the keys are on, once the page is drawn: the one they
-    /// were on, found again, or the first in view when they have not been
-    /// anywhere on the page yet or theirs has gone from it.
+    /// The control the keys are currently on, in the active focus pane.
+    #[cfg(test)]
     fn lit(&mut self) -> Option<Spot> {
-        let scroll = self.resting();
-        self.spots()?;
-        let spots = self.spots.as_deref().expect("made above");
-        let found = match self.top().2 {
-            Focus::Off => return None,
-            Focus::On(at) => focus::find(spots, &at),
-            Focus::Unset => None,
-        };
-        let spot = spots[found.or_else(|| self.first_in_view(spots, scroll))?];
-        self.stack.last_mut().expect("the page stack always holds a page").2 = Focus::On(spot);
-        Some(spot)
+        self.lit_on(self.focus_pane())
     }
 
-    /// The first of the page's own controls in view at `scroll`, or else
-    /// the bottom strip's first, or else the `<` or the top strip's first.
-    fn first_in_view(&self, spots: &[Spot], scroll: f32) -> Option<usize> {
-        let band = self.band(scroll);
-        let k = spots.iter().position(|s| s.group == Group::Page && self.place(s, scroll).is_some_and(|r| within(r, band)));
-        k.or_else(|| spots.iter().position(|s| s.group == Group::Dock))
-            .or_else(|| spots.iter().position(|s| matches!(s.group, Group::Fixed | Group::Strip)))
-    }
 
-    /// Where on screen `s` is with the page `offset` pixels down; nowhere
-    /// for a search bar folded away.
-    fn place(&self, s: &Spot, offset: f32) -> Option<Rect> {
-        let fr = self.frame.as_ref().expect("a control is placed on the page drawn");
-        let dy = match s.group {
-            Group::Fixed => 0.0,
-            Group::Strip => pinned_top(&self.theme(), fr.pinned.as_ref().expect("the strip holds its controls"), offset),
-            Group::Page => return fr.shown(s.rect, offset),
-            Group::Dock => self.h as f32 - fr.dock.as_ref().expect("the dock holds its controls").canvas.h as f32,
-        };
-        Some(Rect { y: s.rect.y + dy, ..s.rect })
-    }
 
-    /// The band of the screen the page's own controls show in with the page
-    /// at `scroll`: under the bar, or under the strip held there, down to
-    /// the strip held at the bottom.
+    #[cfg(test)]
     fn band(&self, scroll: f32) -> (f32, f32) {
-        let t = self.theme();
-        let fr = self.frame.as_ref().expect("the band is the page drawn's");
-        let top = match &fr.pinned {
-            Some(p) => pinned_top(&t, p, scroll) + p.canvas.h as f32,
-            None => widgets::bar_bottom(&t),
-        };
-        (top, self.h as f32 - fr.dock.as_ref().map_or(0.0, |d| d.canvas.h as f32))
+        self.band_on(Pane::Detail, scroll)
     }
 
-    /// Whether `s` shows, in part at least, with the page at `scroll`.
+    #[cfg(test)]
     fn shows(&self, s: &Spot, scroll: f32) -> bool {
-        s.group != Group::Page || self.place(s, scroll).is_some_and(|r| within(r, self.band(scroll)))
+        self.shows_on(Pane::Detail, s, scroll)
     }
 
-    /// How far down to scroll the page from `scroll` to show `s` whole, a
-    /// margin clear of the band's edges, or as much of it from its top as
-    /// fits. A search bar under the large title shows only unfolded, at
-    /// the page's top, and a page scrolled down to show any other control
-    /// goes on to fold the bar away whole.
-    fn reveal(&self, s: &Spot, scroll: f32) -> f32 {
-        let fr = self.frame.as_ref().expect("a control is revealed on the page drawn");
-        let fold = fr.fold.filter(|_| s.group == Group::Page);
-        if fold.is_some_and(|f| f.bar == s.rect) {
-            return 0.0;
-        }
-        let margin = self.theme().m.margin;
-        let (top, bottom) = self.band(scroll);
-        let (top, bottom) = (top + margin, bottom - margin);
-        let r = self.place(s, scroll).expect("only a search bar folded away has no place");
-        let d = if r.y < top {
-            r.y - top
-        } else if r.y + r.h > bottom {
-            (r.y + r.h - bottom).min(r.y - top)
-        } else {
-            0.0
-        };
-        let target = scroll + d;
-        let target = fold.map_or(target, |f| if target > 0.0 && target < f.span { f.span } else { target });
-        target.clamp(0.0, self.max_scroll())
-    }
 
     /// Where the page comes to rest: where the keys are scrolling it to, or
     /// where it is.
@@ -7731,11 +8132,9 @@ impl App {
     /// A page come to rest with its search bar part folded eases on from
     /// there to fold the bar away or unfold it whole, whichever is nearer.
     fn settle_fold(&mut self, now: u64) {
-        let Some(fr) = self.frame.as_ref() else { return };
         let at = self.top().1;
-        let rest = fr.settle(at).min(self.max_scroll());
-        if rest != at {
-            self.seek = Some((rest, Spring::new(now, at - rest, 0.0, FOLD_PERIOD)));
+        let max = self.max_scroll();
+        if scroll::settle_fold(self.frame.as_ref(), at, max, &mut self.seek, now) {
             self.dirty = true;
         }
     }
@@ -7748,40 +8147,21 @@ impl App {
         self.dirty = true;
     }
 
-    /// The light on the control the keys are on while they work the page:
-    /// the part of the screen its control is drawn in, where the light
-    /// falls with the page `offset` pixels down, how round it is, and its
-    /// tint, stronger while the power key is held down on it.
     fn light(&mut self, offset: f32) -> Option<(Group, Rect, f32, Rgba)> {
-        if !self.keys {
-            return None;
-        }
-        let spot = self.lit()?;
-        let t = self.theme();
-        let keypad = self.screen() == Screen::Decrypt && matches!(self.state.data, Data::Locked { keys: Keys::Digits, .. });
-        let (r, radius) = focus::lit(&t, spot.stop, self.place(&spot, offset)?, keypad);
-        let held = matches!(self.button, Some((_, Press::Power { .. } | Press::Slide { .. })));
-        let alpha = if held || self.adjusting { LIGHT_HELD_ALPHA } else { LIGHT_ALPHA };
-        Some((spot.group, r, radius, t.pal.accent.with_alpha(alpha)))
+        self.light_on(Pane::Detail, offset)
     }
 
     /// Whether the page is gliding, springing back, or easing on of its own
     /// accord at `now`.
     fn in_motion(&self, now: u64) -> bool {
-        self.fling.is_some_and(|fl| !fl.at(now).1) || self.bounce.is_some_and(|b| !b.at(now).1) || self.seek.is_some_and(|(_, s)| !s.at(now).1)
+        scroll::in_motion(self.fling, self.bounce, self.seek, now)
     }
 
     /// Stop a page gliding, springing back or easing on of its own accord,
     /// where it has got to, for a finger to hold: one past its end stays
     /// out there as the finger's pull. Whether there was one.
     fn catch(&mut self, now: u64) -> bool {
-        let glide = self.fling.take().is_some_and(|fl| !fl.at(now).1);
-        let seeking = self.seek.take().is_some_and(|(_, s)| !s.at(now).1);
-        let spring = self.bounce.take().map(|b| b.at(now)).filter(|&(_, done)| !done);
-        if let Some((offset, _)) = spring {
-            self.pull = motion::unrubber(offset, self.h as f32);
-        }
-        glide || seeking || spring.is_some()
+        scroll::catch(&mut self.pull, &mut self.bounce, &mut self.fling, &mut self.seek, self.h, now)
     }
 
     /// Move the page `d` pixels under a dragging finger (positive moves it
@@ -7790,21 +8170,10 @@ impl App {
     /// before the page scrolls again.
     fn drag_by(&mut self, d: f32) {
         self.dirty = true;
-        let mut d = d;
-        if self.pull != 0.0 {
-            let pull = self.pull + d;
-            if pull * self.pull > 0.0 {
-                self.pull = pull;
-                return;
-            }
-            self.pull = 0.0;
-            d = pull;
-        }
         let max = self.max_scroll();
-        let top = self.top_mut();
-        let next = top.1 + d;
-        top.1 = next.clamp(0.0, max);
-        self.pull = next - top.1;
+        let mut s = self.top().1;
+        scroll::drag_by(&mut s, &mut self.pull, max, d);
+        self.top_mut().1 = s;
     }
 
     fn on_knob(&self, track: Rect, x: f32) -> bool {
@@ -7813,7 +8182,8 @@ impl App {
     }
 
     fn set_slider(&mut self, t: &Theme, which: Slider, track: Rect, x: f32) {
-        self.set_level(t, which, track, (x - track.x) / track.w);
+        let travel = (track.w - track.h).max(1.0);
+        self.set_level(t, which, track, (x - track.x - track.h / 2.0) / travel);
     }
 
     /// Where a slider stands, as a share of its span.
@@ -7916,11 +8286,11 @@ mod tests {
     const H: u32 = 3200;
     const PPD: f32 = 3.5;
 
-    fn fonts() -> Fonts {
+    pub(super) fn fonts() -> Fonts {
         crate::font::bundled()
     }
 
-    fn info() -> DeviceInfo {
+    pub(super) fn info() -> DeviceInfo {
         DeviceInfo {
             model: "Xiaomi 13 Ultra".into(),
             codename: "ishtar".into(),
@@ -8422,7 +8792,7 @@ mod tests {
     }
 
     /// The grey of the screen's pixel at (`x`, `y`).
-    fn grey_at(c: &Canvas, x: f32, y: f32) -> u8 {
+    pub(super) fn grey_at(c: &Canvas, x: f32, y: f32) -> u8 {
         c.data[((y as u32 * c.w + x as u32) * 4) as usize]
     }
 
@@ -8433,7 +8803,7 @@ mod tests {
     }
 
     /// A copy of the screen.
-    fn shot(c: &Canvas) -> Canvas {
+    pub(super) fn shot(c: &Canvas) -> Canvas {
         c.clone()
     }
 
@@ -9199,10 +9569,11 @@ mod tests {
         let mut app = App::new(Screen::Settings, W, H, PPD);
         let track = app.frame(&f, &i).hits.iter().find(|h| h.action == Action::Slider(Slider::Brightness)).unwrap().rect;
         let y = track.centre().1 - app.top().1;
-        assert!(app.touch(Touch::Down(track.x + track.w * 0.25, y), &f, 0).is_empty());
-        assert_eq!(app.panel(0), Some(0.25));
-        assert!(app.touch(Touch::Move(track.x + track.w * 0.75, y + 40.0), &f, 0).is_empty());
-        assert_eq!(app.panel(0), Some(0.75));
+        let travel = track.w - track.h;
+        assert!(app.touch(Touch::Down(track.x + track.h / 2.0 + travel * 0.25, y), &f, 0).is_empty());
+        assert!((app.panel(0).unwrap() - 0.25).abs() < 1e-5);
+        assert!(app.touch(Touch::Move(track.x + track.h / 2.0 + travel * 0.75, y + 40.0), &f, 0).is_empty());
+        assert!((app.panel(0).unwrap() - 0.75).abs() < 1e-5);
         assert!(app.touch(Touch::Up, &f, 0).is_empty(), "the panel shows the brightness");
         assert_eq!(app.state.brightness, 0.75);
     }
@@ -9214,7 +9585,8 @@ mod tests {
         let track = app.frame(&f, &i).hits.iter().find(|h| h.action == Action::Slider(Slider::Vibration)).unwrap().rect;
         let y = track.centre().1 - app.top().1;
         assert!(app.touch(Touch::Down(track.x + track.w * 0.25, y), &f, 0).is_empty());
-        assert!(app.touch(Touch::Move(track.x + track.w * 0.8, y + 40.0), &f, 0).is_empty(), "nothing taps while the finger moves");
+        let x = track.x + track.h / 2.0 + (track.w - track.h) * 0.8;
+        assert!(app.touch(Touch::Move(x, y + 40.0), &f, 0).is_empty(), "nothing taps while the finger moves");
         assert_eq!(app.touch(Touch::Up, &f, 0), vec![Effect::Haptic], "let go, the motor taps");
         assert!((app.state.vibration - 0.8).abs() < 1e-5);
         assert!(app.touch(Touch::Down(track.x - 50.0, y), &f, 0).is_empty());
@@ -9413,14 +9785,14 @@ mod tests {
     }
 
     /// Press `key` and let it go.
-    fn press(app: &mut App, key: Key, now: u64) -> Vec<Effect> {
+    pub(super) fn press(app: &mut App, key: Key, now: u64) -> Vec<Effect> {
         let mut fx = app.key(key, now);
         fx.extend(app.key_up(key, now));
         fx
     }
 
     /// The control the keys are on, on the page drawn.
-    fn lit(app: &mut App, f: &Fonts, i: &DeviceInfo) -> Option<Stop> {
+    pub(super) fn lit(app: &mut App, f: &Fonts, i: &DeviceInfo) -> Option<Stop> {
         app.frame(f, i);
         app.lit().map(|s| s.stop)
     }
@@ -11558,6 +11930,9 @@ mod tests {
         assert!(!offered(&mut app), "a phone that keeps no recovery partition in each slot");
         app.state.recovery_partitions = true;
         app.refresh();
+        assert!(!offered(&mut app), "a phone without a configured recovery release source");
+        app.state.recovery_updates = true;
+        app.refresh();
         assert!(tap(&mut app, &f, &i, Action::Open(Screen::SkywardUpdate)).is_empty(), "nothing is asked without a network");
         assert!(tap(&mut app, &f, &i, Action::CheckSkyward).is_empty());
         assert_eq!(app.screen(), Screen::Wlan, "asking takes a network, which the WLAN page joins");
@@ -11595,6 +11970,7 @@ mod tests {
         let mut app = App::new(Screen::Settings, W, H, PPD);
         app.state.wlan = Some(connected("Skyward"));
         app.state.recovery_partitions = true;
+        app.state.recovery_updates = true;
         app.refresh();
         assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::SkywardUpdate)), vec![Effect::CheckSkyward]);
         app.skyward_checked(Err(Unanswered::Failed("GitHub answered 403 Forbidden: API rate limit exceeded".into())));

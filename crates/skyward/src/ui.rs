@@ -1353,6 +1353,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
     let both = |base: &str| -> Result<bool> { Ok(by_name.join(format!("{base}_a")).try_exists()? && by_name.join(format!("{base}_b")).try_exists()?) };
     let one = |base: &str| -> Result<bool> { Ok(both(base)? || by_name.join(base).try_exists()?) };
     app.state.recovery_partitions = one("recovery")?;
+    app.state.recovery_updates = cfg.recovery_update().is_some();
     app.state.dual_boot = app.state.recovery_partitions && both("boot")? && both("init_boot")?;
     // The second system's work; the systems are read at once, for the home
     // page to name the one that starts, once a switch cut off before is
@@ -1533,7 +1534,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                 let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
                 None
             });
-            Some(wlan::Worker::start(w.clone(), modules, libraries, servers.clone())?)
+            Some(wlan::Worker::start(w.clone(), modules, libraries, servers.clone(), &cfg.services)?)
         }
         None => None,
     };
@@ -2886,11 +2887,11 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
                     // report when it cannot be read.
                     Effect::CheckSkyward => {
                         ensure!(checker.is_none(), "the releases are being asked already");
-                        let update = cfg.update.as_ref().context("this phone's releases are not known")?;
+                        let update = cfg.recovery_update().context("this phone's releases are not known")?;
                         let probe = cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
                         let task = updates::Task::Check {
                             repo: update.repo.clone(),
-                            asset: update.asset.clone(),
+                            asset: update.asset.clone().unwrap_or_else(|| format!("skyward-{}.img", cfg.device.codename)),
                             build: skyward_info::BUILD.to_string(),
                             probe,
                         };

@@ -441,7 +441,7 @@ pub fn list<'a>(l: Lang, names: impl IntoIterator<Item = &'a str>) -> String {
     Lang::speak(l);
     let small = T_LIST_LOWERCASE_AFTER_FIRST[l as usize];
     let names: Vec<String> = names.into_iter().enumerate().map(|(k, n)| if small && k > 0 { in_sentence(l, n) } else { n.to_string() }).collect();
-    names.join(&T_LIST_SEPARATOR)
+    names.join(T_LIST_SEPARATOR)
 }
 
 /// Users by how the pages call them: the owner, then the others by number,
