@@ -273,20 +273,25 @@ mod tests {
 
     #[test]
     fn the_typeface_draws_every_text_the_pages_write() {
-        let f = crate::font::bundled();
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let resources = manifest.join("../../resources/fonts");
         let mut source = Texts::default();
         read(&mut source, &manifest.join("src"));
         assert!(source.0.iter().any(|t| t.contains("Fastboot")), "the texts the source writes itself are read");
-        let unwritten = |texts: &[String]| texts.iter().flat_map(|t| t.chars()).filter(|&ch| !ch.is_control() && !f.body.has(ch)).collect::<BTreeSet<char>>();
-        assert!(unwritten(&source.0).is_empty(), "MiSans draws none of {:?}, which the source writes", unwritten(&source.0));
-        for lang in Lang::ALL {
-            let file = manifest.join("locales").join(format!("{}.toml", lang.tag()));
-            let table: toml::Table = fs::read_to_string(&file).unwrap().parse().unwrap();
-            let mut texts = Vec::new();
-            written(&table, &mut texts);
-            assert!(texts.len() > 1000, "the texts of {lang:?} are read");
-            assert!(unwritten(&texts).is_empty(), "MiSans draws none of {:?}, which {lang:?} writes", unwritten(&texts));
+        for name in ["MiSansVF.ttf", "MiSansVF-r8q.ttf"] {
+            let f = crate::font::Fonts::load(resources.join(name), 0, resources.join("KirkMono-Regular.ttf")).unwrap();
+            let unwritten = |texts: &[String]| {
+                texts.iter().flat_map(|t| t.chars()).filter(|&ch| !ch.is_control() && !f.body.has(ch)).collect::<BTreeSet<char>>()
+            };
+            assert!(unwritten(&source.0).is_empty(), "{name} draws none of {:?}, which the source writes", unwritten(&source.0));
+            for lang in Lang::ALL {
+                let file = manifest.join("locales").join(format!("{}.toml", lang.tag()));
+                let table: toml::Table = fs::read_to_string(&file).unwrap().parse().unwrap();
+                let mut texts = Vec::new();
+                written(&table, &mut texts);
+                assert!(texts.len() > 1000, "the texts of {lang:?} are read");
+                assert!(unwritten(&texts).is_empty(), "{name} draws none of {:?}, which {lang:?} writes", unwritten(&texts));
+            }
         }
     }
 

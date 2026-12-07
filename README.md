@@ -2,30 +2,23 @@
 
 # Skyward
 
-Skyward is a recovery written in Rust, from scratch. This is a fork's generic
-branch: it carries the code, not one phone's files. Device branches add a
-`devices/<codename>.toml`, a build script and a release workflow; the ThinkPhone
-(`bronco`) branch is `device/bronco`, and the Galaxy S20 FE 5G (`r8q`) branch is `device/r8q`.
-
+Skyward is a recovery written in Rust. The `device/combined` branch builds for
+the Motorola ThinkPhone and Samsung Galaxy S20 FE 5G from one source tree.
+Each image is packed with its own device configuration and recovery ramdisk.
 
 ## Fork changes
 
-- Payload/OTA tooling
-- Recovery updates from the fork's own releases
-- Installer compatibility/hardening, with `7za`, `zstd` and `unzip` built in
-- Settings persist
-- Safety fixes
-- An older build or security patch is agreed to by a swipe, not refused
-- Payload data is checked before it is written, and an install waits on
-  update_engine itself rather than on helpers that keep its pipes open
-- Install scripts run where a package cannot clear them, and a partition that
-  stays read-only says why
-- A build.prop that cannot be read is left out instead of stopping the recovery
-- Programs another system keeps elsewhere are looked for, and a missing one no
-  longer stops the recovery
-- Pages a phone cannot use are left out: the ROM update page without a feed,
-  the charge limit without its switch, and A/B updates without slots
-
+| Patch area | What remains compared with upstream 0.5.2 | Scope |
+| --- | --- | --- |
+| Device builds | Infinity X recovery base and slot-aware releases for ThinkPhone. LineageOS recovery base, gzip ramdisk, compact font and Odin packaging for Galaxy S20 FE 5G. | `bronco` / `r8q` |
+| SD card | Detect and mount the tray by controller. Patch GPIO 77 to active-low with a pull-up in the packed recovery's device trees. | `r8q` |
+| Partition layout | Handle unsuffixed partitions, open data and keep the recovery on a device with a single recovery partition. | Non-A/B devices |
+| Decryption and vendor services | Preserve inline encryption, find the device's key services and libraries, and use the installed system's build properties. Both device configs include their tuned Qualcomm service chains. | Shared code and device configs |
+| Installer and sideload | Inspect and extract OTA payload images, check package and partition compatibility, confirm downgrades, support more update-script tools, and harden USB handover and update-engine cleanup. | Shared |
+| Updates | Read per-device recovery assets from the fork's GitHub releases. The optional Infinity X ROM updater is enabled through a ROM feed in the device config. | Shared, with recovery updates enabled on both devices |
+| WLAN, charging and settings | Persist settings and saved Wi-Fi networks, restore WLAN when requested, and follow the OS charge limit through the configured device switch. | Shared code and device configs |
+| Backup and file operations | Keep restores within the selected partition, improve backup I/O and cleanup, and support the microSD tray wherever configured. | Shared |
+| UI and packaging | Keep the 15-language catalog, USB status icon and device-specific feature visibility. Carry the fork's installer tools. | Shared |
 
 ## Features
 
@@ -78,10 +71,21 @@ is built as a static program:
 RUSTFLAGS="-C target-feature=+crt-static" cargo ndk -t arm64-v8a --platform 30 build --release -p skyward-system-init --target-dir target/system-init
 ```
 
-The service is built for the phone and the packer for the computer. Packing an
-image needs the phone's stock recovery and a device configuration; a device
-branch supplies both. See `scripts/build-bronco.sh` on the `device/bronco` branch and
-`scripts/build-r8q.sh` on the `device/r8q` branch for examples.
+The packer builds each image with the matching configuration and base recovery.
+
+| Device | Config | Build command | Release tag | Flash format |
+| --- | --- | --- | --- | --- |
+| ThinkPhone (`bronco`) | [bronco.toml](devices/bronco.toml) | `scripts/build-bronco.sh --stock /path/to/infinity-x/recovery.img` | `bronco-*` | `skyward-bronco.img` for fastboot on the active recovery slot |
+| Galaxy S20 FE 5G (`r8q`) | [r8q.toml](devices/r8q.toml) | `scripts/build-r8q.sh` | `r8q-*` | `skyward-r8q.tar` for Odin AP or `skyward-r8q.img` for Heimdall RECOVERY |
+
+The **Release bronco** workflow verifies the Infinity X recovery against the ROM
+mirror's published SHA-256. The **Release r8q** workflow uses the checksum pinned
+in its build script for the LineageOS recovery. Local outputs default to `out/`
+and include SHA-256 files. The r8q image uses a compact MiSans font so it fits
+its recovery partition. If the language catalogs gain characters, regenerate
+the font with `python scripts/subset-r8q-font.py` using Python with FontTools
+installed. Set `SKYWARD_DEVICE=bronco` or `SKYWARD_DEVICE=r8q`
+when previewing a device.
 
 Tests and lints run on the computer; what runs only on the phone is linted for
 it:

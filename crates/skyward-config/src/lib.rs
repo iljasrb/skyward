@@ -781,6 +781,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bronco_keeps_slots_and_its_own_release_image() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/bronco.toml")).unwrap();
+        assert_eq!((cfg.device.codename.as_str(), cfg.device.ab), ("bronco", true));
+        assert_eq!((cfg.display.width, cfg.display.height, cfg.display.density), (1080, 2400, 400));
+        assert!(cfg.sdcard.is_none());
+        assert_eq!(cfg.firmware.as_ref().map(|firmware| firmware.partition.as_str()), Some("modem"));
+        assert_eq!(cfg.recovery_update().unwrap().asset.as_deref(), Some("skyward-bronco.img"));
+        assert!(cfg.charging.is_some());
+        assert!(cfg.rom.is_none());
+        assert!(cfg.services.iter().any(|service| service.path == "/vendor/bin/qseecomd"));
+    }
+
+    #[test]
+    fn r8q_keeps_its_single_recovery_and_sd_card_setup() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/r8q.toml")).unwrap();
+        assert_eq!((cfg.device.codename.as_str(), cfg.device.ab), ("r8q", false));
+        assert_eq!((cfg.display.width, cfg.display.height, cfg.display.density), (1080, 2400, 420));
+        let card = cfg.sdcard.as_ref().unwrap();
+        assert_eq!((card.host.as_str(), card.detect_pin), ("8804000.sdhci", Some(77)));
+        assert_eq!(cfg.recovery_update().unwrap().asset.as_deref(), Some("skyward-r8q.img"));
+        assert!(cfg.charging.is_some());
+        assert!(cfg.rom.is_none());
+        assert!(cfg.services.iter().any(|service| service.path == "/vendor/bin/qseecomd"));
+    }
+
+    #[test]
     fn the_commands_sit_beside_the_recovery_service_binary() {
         let folder = |path: &str| Path::new(path).parent().map(Path::to_path_buf);
         for command in ramdisk::COMMANDS {
